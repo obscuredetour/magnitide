@@ -5,6 +5,8 @@ edition = "2024"
 description = "Trial: Magnitide's library views on GPUI Kit, to compare with the Tauri app"
 license = "GPL-3.0-or-later"
 publish = false
+# `cargo run` runs the trial; the test-library generator is `--bin make-test-library`.
+default-run = "magnitide-gpui"
 
 # A workspace of its own while this is a trial, so GPUI Kit stays out of the
 # main workspace's lockfile, `cargo clippy --workspace` and CI.

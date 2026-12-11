@@ -13,6 +13,19 @@ MAGNITIDE_TRIAL_REPEAT=500 cargo run --release -- "<library folder>"   # books c
 A Magnitide library is opened through core, so it takes the library lock: close the Tauri app
 first, or use a calibre library, which opens read-only.
 
+## A large library for both apps
+
+`make-test-library` writes a small library out as a large calibre library on disk, so the trial
+and the Tauri app can open the same folder:
+
+```sh
+cargo run --release --bin make-test-library -- "<source library>" "<new folder>" 500
+```
+
+Each book is copied 500 times with its own id, folder and uuid. The folders hold links: covers
+point to one local copy of the source's covers, formats to the source's files. From a 104-book
+library that's 52,000 books, a 125 MB `metadata.db` and about 20 seconds.
+
 ## What it has
 
 - **Table** (`table.rs`): Kit's `DataTable`, virtualized, resizable columns, sorting in Rust with
