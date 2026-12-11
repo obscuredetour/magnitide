@@ -83,3 +83,5 @@ What's done and what's next, in roughly the order it happened. The
 - [ ] Server mode: a headless server (Docker, NAS) with accounts, Kobo sync
 - [x] Server mode, schema: a compatibility floor beside the schema version (`user_version` bumped only by migrations older readers can't survive, the full version in `library_info`), so a server and an app on different versions can share a library through additive changes: an older app opens, read-write, a library whose floor it meets
 - [ ] Server mode, plugins: Magnitide plugins run the same there; questions mid-run (`ui.ask`) answered by a per-library policy instead of a dialog
+- [ ] Client mode: Magnitide on another computer connects to a library server instead of opening a library folder, read-only. The whole catalogue (search, sort, covers and custom fields as for a local library), comics read with their pages streamed from the server, and reading progress sent back through its KOReader progress sync. Changes to the library stay on the computer that holds it
+- [ ] Comic page streaming from the library server (OPDS-PSE), for client mode, and for Panels and Chunky

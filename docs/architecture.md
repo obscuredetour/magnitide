@@ -311,8 +311,44 @@ In order of value for effort:
 5. calibre's wireless-device protocol, so KOReader's "Calibre" plugin can
    connect.
 
-The desktop app may later connect to a server as a client instead of opening
-a library file directly.
+The desktop app can also connect to a server as a client (below).
+
+## Client mode (planned)
+
+Magnitide on a second computer connects to a library server (the app's own,
+or later the headless one) instead of opening a library folder: a third kind
+of library beside Magnitide and calibre. A library has one writer, the
+computer that holds it. A second copy can't open it over a file share (the
+library lock refuses it, and SQLite isn't safe on network filesystems), so
+other computers read through the server. The setup this is for: the library
+and its imports (a calibre plugin reading the Kobo desktop app's books) stay
+on an always-on Mac that serves with its window closed, and a laptop browses
+and reads from it.
+
+- **Catalogue**: a read-only endpoint on the server that sends the whole
+  `Catalog` (the server already holds it) and cover thumbnails, so search,
+  sort, the grid and list, and custom fields work as for a local library.
+  OPDS is paged and leaves fields out, so it won't do for the app. The client
+  reloads it when the library changes (a version the server reports).
+- **Comics** are read in the existing viewer, with pages streamed from the
+  archive (OPDS-PSE, as the viewer's `page://` scheme does locally). The same
+  streaming lets Panels and Chunky read from the server without downloading.
+  Other books download to open in the default app, and are cached.
+- **Progress** goes back through the server's KOReader progress sync, under
+  the library file's own fingerprint (`files.fingerprint`, sent with the
+  catalogue), which the library already matches. So there's no new write
+  path into the library, and "newer wins" keeps the client, e-readers and the
+  app on the server from fighting.
+- **Read-only**, like a calibre library: editing, adding books, merging,
+  conversion, write-back and shelves are unavailable. Changing the library
+  from another computer belongs to server mode (accounts, write endpoints,
+  two people changing one book).
+- **Password**: the server's. Plain HTTP on a home network; away from home
+  it needs a VPN such as Tailscale, or with server mode, TLS from a reverse
+  proxy.
+- Later: sending to an e-reader plugged into the client (download from the
+  server, then the usual transfer), and opened comics cached for reading
+  offline.
 
 ## Extensibility
 
@@ -433,3 +469,4 @@ a library file directly.
 | 2026-12-11 | The library format has a compatibility floor beside its schema version: `user_version` is the floor, raised only by migrations older apps can't survive, and the full version lives in `library_info.schema_version`. An app opens, read-write, any library whose floor it meets, newer or not, and runs no migrations it doesn't know, so a server and an app on different versions can share a library across additive changes. Read-write because 0.11.0 and earlier already open such libraries so; an additive migration therefore has to be safe against an older app's writes. The floor starts at 5, 0.11.0's schema, which those releases read as the full version. |
 | 2026-12-11 | The library server keeps running with the window closed inside the desktop app (a setting, off by default: the window hides, a tray icon stays, the Dock icon goes on macOS), and the app can start at login straight to the tray, rather than a headless Docker server on the same machine: Docker on macOS runs in a Linux VM, and SQLite's WAL isn't safe across that bind mount while the app writes the same library; importing (a calibre plugin reading the Kobo desktop app's books) stays in the app anyway. The headless server remains planned for Linux and NAS. Every quit goes through `ExitRequested`, macOS's ⌘Q included (a Quit item of our own), and a window is never hidden without a tray to bring it back. |
 | 2026-12-11 | macOS releases build on the macOS 26 runners, for Xcode 26's SDK: macOS 26 draws an app built against an older SDK in its old style, the traffic lights out of line with the toolbar (a build step fails on an older SDK). macOS 15 and earlier draw the classic style whatever the SDK, and the two need different offsets, so the main window is made in Rust (`window.rs`, `"create": false` in tauri.conf.json) with the offset picked from macOS's version at startup; Tauri places the traffic lights only when a window is made. `MAGNITIDE_TRAFFIC_LIGHTS=x,y` overrides it, for lining them up. |
+| 2026-12-11 | A second computer reads the library through the library server, as a client (planned): Magnitide connects to the server instead of opening a library folder, browses the whole catalogue from a read-only endpoint, streams comic pages, and sends reading progress through the server's KOReader progress sync, under the library file's fingerprint. Opening the library over a file share isn't an option (the lock refuses a second writer, and SQLite isn't safe on network filesystems), and the progress-sync endpoint, matched by fingerprint with "newer wins", is already the one safe way into the library from outside, so client mode needs no new write path. Changing the library stays on the computer that holds it until server mode adds accounts and write endpoints. |
