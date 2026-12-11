@@ -1,0 +1,23 @@
+[package]
+name = "magnitide-gpui"
+version = "0.0.0"
+edition = "2024"
+description = "Trial: Magnitide's library views on GPUI Kit, to compare with the Tauri app"
+license = "GPL-3.0-or-later"
+publish = false
+
+# A workspace of its own while this is a trial, so GPUI Kit stays out of the
+# main workspace's lockfile, `cargo clippy --workspace` and CI.
+[workspace]
+
+[dependencies]
+# Kit, its GPUI snapshot (gpui-pre 0.3.16) and gpui-rsx move together:
+# gpui-rsx 0.14.0 is verified against Kit 0.13.0 only. The `gpui` alias keeps
+# the paths gpui-rsx's expansions use.
+gpui = { package = "gpui-kit", version = "=0.13.0" }
+gpui-rsx = "=0.14.0"
+
+anyhow = "1.0.104"
+calibre-compat = { path = "../calibre-compat" }
+magnitide-catalog = { path = "../catalog" }
+magnitide-core = { path = "../core" }

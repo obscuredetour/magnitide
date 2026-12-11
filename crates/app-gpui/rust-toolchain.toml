@@ -1,0 +1,5 @@
+# GPUI Kit 0.13's GPUI snapshot (gpui-pre 0.3.16) uses `str::trim_prefix`,
+# stable from Rust 1.100. The main workspace stays on whatever stable is.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

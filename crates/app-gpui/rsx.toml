@@ -1,0 +1,5 @@
+# gpui-rsx reads numeric spacing as pixels by default (`gap-4` = 4px). The
+# Solid UI is Tailwind, where `gap-4` is 16px, so classes carried over from it
+# keep their meaning only with Tailwind's 4px scale.
+[options]
+spacing-scale = "tailwind"

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The GPUI trial keeps a workspace and lockfile of its own (crates/app-gpui/Cargo.toml).
+exclude = ["crates/app-gpui"]
 
 # One version for the app and every crate: bump it here (and in
 # crates/app/ui/package.json) for a release. tauri.conf.json takes it from here.
