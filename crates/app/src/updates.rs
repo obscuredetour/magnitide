@@ -203,10 +203,17 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
     let _ = app.emit(UPDATE_PROGRESS_EVENT, UpdateProgress::Installing);
     // Blocks while pkexec asks for a password (deb, rpm); on Windows it doesn't return.
     let version = update.version.clone();
-    tauri::async_runtime::spawn_blocking(move || update.install(bytes))
+    // The relaunch carries this launch's arguments, the one at login's too:
+    // have it open the window rather than the tray (see background.rs).
+    crate::background::show_after_update(&app);
+    let installed = tauri::async_runtime::spawn_blocking(move || update.install(bytes))
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Couldn’t install Magnitide {version}: {e}"))?;
+        .map_err(|e| format!("Couldn’t install Magnitide {version}: {e}"));
+    if installed.is_err() {
+        crate::background::forget_show_after_update(&app);
+    }
+    installed?;
     // Through RunEvent::ExitRequested, so plugins hear the library close.
     app.request_restart();
     Ok(())

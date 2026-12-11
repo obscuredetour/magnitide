@@ -1,11 +1,13 @@
 //! macOS menu bar: Tauri's default menu plus "Settings… ⌘," in the app menu,
-//! where macOS apps keep it, and Zoom In / Zoom Out / Actual Size in View. (Windows and Linux have no menu bar; the UI
+//! where macOS apps keep it, a Quit ⌘Q that quits the way the rest of the app
+//! does, and Zoom In / Zoom Out / Actual Size in View. (Windows and Linux have no menu bar; the UI
 //! handles Ctrl+, itself there.)
 
 use tauri::menu::{Menu, MenuEvent, MenuItem, MenuItemKind, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, Runtime};
 
 const SETTINGS_ID: &str = "settings";
+const QUIT_ID: &str = "quit";
 
 /// Event telling the UI to open the settings dialog. The UI listens for this
 /// name in `ui/src/api.ts` (`onOpenSettings`).
@@ -29,6 +31,17 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     if let Some(MenuItemKind::Submenu(app_menu)) = menu.items()?.into_iter().next() {
         app_menu.insert(&settings, 2)?;
         app_menu.insert(&PredefinedMenuItem::separator(app)?, 3)?;
+        // The predefined Quit ends the app straight away, skipping
+        // RunEvent::ExitRequested; ours goes through it (see main).
+        for item in app_menu.items()? {
+            if let MenuItemKind::Predefined(quit) = &item
+                && quit.text()?.starts_with("Quit")
+            {
+                app_menu.remove(quit)?;
+            }
+        }
+        let name = &app.package_info().name;
+        app_menu.append(&MenuItem::with_id(app, QUIT_ID, format!("Quit {name}"), true, Some("CmdOrCtrl+Q"))?)?;
     }
     // The default View menu has only Enter Full Screen; zooming goes above it.
     for item in menu.items()? {
@@ -48,6 +61,8 @@ pub fn handle<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
     // Nothing useful to do if the UI isn't listening yet.
     if event.id() == SETTINGS_ID {
         let _ = app.emit(OPEN_SETTINGS_EVENT, ());
+    } else if event.id() == QUIT_ID {
+        app.exit(0);
     } else if let Some(id) = event.id().as_ref().strip_prefix("zoom-") {
         let _ = app.emit(ZOOM_EVENT, id);
     }

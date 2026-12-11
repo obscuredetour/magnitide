@@ -66,6 +66,7 @@ import type { CalibreInstall } from './bindings/CalibreInstall';
 import type { InstallProgress } from './bindings/InstallProgress';
 import type { ApplyReport } from './bindings/ApplyReport';
 import type { ServerStatus } from './bindings/ServerStatus';
+import type { BackgroundStatus } from './bindings/BackgroundStatus';
 import type { UpdateInfo } from './bindings/UpdateInfo';
 import type { UpdateProgress } from './bindings/UpdateProgress';
 import type { UpdateStatus } from './bindings/UpdateStatus';
@@ -150,6 +151,7 @@ export type {
   CalibreInstall,
   InstallProgress,
   ServerStatus,
+  BackgroundStatus,
   UpdateInfo,
   UpdateProgress,
   UpdateStatus,
@@ -446,6 +448,13 @@ export const api = {
   /** Turn the server on or off, or change its port; `password` replaces it ("" removes it, null leaves it). */
   setServer: (enabled: boolean, port: number, password: string | null = null) =>
     invoke<ServerStatus>('set_server', { enabled, port, password }),
+
+  /** Serving with the window closed, and starting at login (Settings › Library Server). */
+  backgroundStatus: () => invoke<BackgroundStatus>('background_status'),
+
+  setKeepServing: (on: boolean) => invoke<BackgroundStatus>('set_keep_serving', { on }),
+
+  setStartAtLogin: (on: boolean) => invoke<BackgroundStatus>('set_start_at_login', { on }),
 
   /** Whether this copy can update itself, and whether it looks for updates by itself (Settings › About). */
   updateStatus: () => invoke<UpdateStatus>('update_status'),
