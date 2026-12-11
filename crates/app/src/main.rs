@@ -15,6 +15,7 @@ mod reading;
 mod server;
 mod themes;
 mod updates;
+mod window;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -128,7 +129,9 @@ fn main() {
         .manage(updates::Pending::default())
         .on_window_event(background::window_event)
         .setup(|app| {
-            // The window starts hidden (tauri.conf.json); a launch at login
+            // Made here, for its traffic lights (window.rs), and hidden.
+            window::create(app.handle())?;
+            // The window starts hidden; a launch at login
             // with background serving on leaves it so, and opens to the tray.
             if !background::init(app.handle()) {
                 background::show_window(app.handle());

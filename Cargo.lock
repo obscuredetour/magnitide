@@ -3071,6 +3071,7 @@ dependencies = [
  "glib",
  "image",
  "keyring",
+ "libc",
  "libloading",
  "magnitide-catalog",
  "magnitide-core",

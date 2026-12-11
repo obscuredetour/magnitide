@@ -30,12 +30,10 @@ use tauri_plugin_autostart::ManagerExt;
 use ts_rs::TS;
 
 use crate::commands::CmdResult;
+use crate::window::MAIN;
 
 /// What a launch at login passes, so it can open to the tray.
 pub const BACKGROUND_ARG: &str = "--background";
-
-/// The app's one window (tauri.conf.json).
-const MAIN_WINDOW: &str = "main";
 
 const TRAY_ID: &str = "magnitide";
 const OPEN_ID: &str = "tray-open";
@@ -230,7 +228,7 @@ fn update_tray(app: &AppHandle, serving: Option<String>) {
     }
     let has_tray = tray.is_some();
     drop(tray);
-    let hidden = app.get_webview_window(MAIN_WINDOW).is_some_and(|w| !w.is_visible().unwrap_or(true));
+    let hidden = app.get_webview_window(MAIN).is_some_and(|w| !w.is_visible().unwrap_or(true));
     if !has_tray && hidden {
         show_window(app);
     }
@@ -275,7 +273,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<Tray> {
 pub fn show_window(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+    if let Some(window) = app.get_webview_window(MAIN) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
@@ -285,7 +283,7 @@ pub fn show_window(app: &AppHandle) {
 /// Closing the window: hidden instead, when background serving says so.
 pub fn window_event(window: &Window, event: &WindowEvent) {
     let WindowEvent::CloseRequested { api, .. } = event else { return };
-    if window.label() != MAIN_WINDOW {
+    if window.label() != MAIN {
         return;
     }
     let state = window.state::<Background>();

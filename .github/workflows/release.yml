@@ -62,8 +62,13 @@ jobs:
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
           import json, os
           all = [
-              {"name": "macOS Apple Silicon", "os": "macos-15"},
-              {"name": "macOS Intel", "os": "macos-15-intel"},
+              # macOS 26 images, for their Xcode 26: macOS 26 draws an app built
+              # against an older SDK in its old style (the traffic lights out of
+              # line with the toolbar). The app still runs on macOS 13
+              # (bundle.macOS.minimumSystemVersion sets the deployment target),
+              # and window.rs places the traffic lights for the macOS it runs on.
+              {"name": "macOS Apple Silicon", "os": "macos-26"},
+              {"name": "macOS Intel", "os": "macos-26-intel"},
               {"name": "Windows", "os": "windows-2022"},
               # The oldest supported Ubuntu, so the AppImage's glibc and WebKitGTK suit most distributions.
               {"name": "Linux", "os": "ubuntu-22.04"},
@@ -97,6 +102,13 @@ jobs:
           ui="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' crates/app/ui/package.json)"
           test "v$v" = "$TAG" || { echo "Cargo.toml's version is $v but the tag is $TAG"; exit 1; }
           test "$ui" = "$v" || { echo "crates/app/ui/package.json's version is $ui, not $v"; exit 1; }
+      # An older SDK puts the traffic lights out of place on macOS 26 (see the matrix).
+      - name: macOS SDK is 26 or newer
+        if: runner.os == 'macOS'
+        run: |
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "Xcode $(xcodebuild -version | head -1), macOS SDK $sdk"
+          [ "${sdk%%.*}" -ge 26 ] || { echo "The macOS SDK is $sdk; the build needs 26 or newer"; exit 1; }
       # Every runner works out whether this release is notarized, so they all
       # write the same release notes.
       - name: Signing
