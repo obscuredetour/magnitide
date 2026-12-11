@@ -89,6 +89,10 @@ pub async fn open_library(app: AppHandle, state: State<'_, AppState>, path: Opti
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| format!("{e:#}"))?;
+    crate::timing::log(format_args!(
+        "open_library: {} ({} books) loaded in {} ms",
+        info.path, info.book_count, info.load_ms
+    ));
 
     if let Some(prev) = state.current().filter(|prev| !same_path(&prev.root, &loaded.root)) {
         drop(prev);
@@ -856,6 +860,7 @@ pub async fn list_books(
     field: Option<String>,
 ) -> CmdResult<Vec<BookRow>> {
     let lib = state.current().ok_or("No library is open")?;
+    let t = Instant::now();
     let query = query.trim();
     let query = (!query.is_empty()).then(|| Query::parse(query)).transpose().map_err(|e| e.to_string())?;
     let mut books: Vec<&Book> =
@@ -871,7 +876,23 @@ pub async fn list_books(
         }
         None => sort_books(&mut books, sort, dir.unwrap_or(sort.natural_dir())),
     }
-    Ok(books.into_iter().map(BookRow::from).collect())
+    let searched = t.elapsed();
+    let rows: Vec<BookRow> = books.into_iter().map(BookRow::from).collect();
+    if crate::timing::enabled() {
+        let built = t.elapsed() - searched;
+        // Tauri serializes the rows again to send them; this measures what that costs.
+        let t = Instant::now();
+        let bytes = serde_json::to_vec(&rows).map(|v| v.len()).unwrap_or_default();
+        crate::timing::log(format_args!(
+            "list_books: {} rows; search and sort {} ms, rows {} ms, JSON {:.1} MB in {} ms",
+            rows.len(),
+            searched.as_millis(),
+            built.as_millis(),
+            bytes as f64 / 1e6,
+            t.elapsed().as_millis()
+        ));
+    }
+    Ok(rows)
 }
 
 /// These books' list rows, in the order asked (unknown ids are skipped).

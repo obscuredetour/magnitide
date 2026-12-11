@@ -216,6 +216,13 @@ export const api = {
   createLibrary: (path: string) => invoke<void>('create_library', { path }),
   /** What kind of library `path` is; null if it isn't one. */
   libraryKindAt: (path: string) => invoke<LibraryKind | null>('library_kind_at', { path }),
+  /** The library folder given on the command line, opened at startup; null if none. */
+  startupLibrary: () => invoke<string | null>('startup_library'),
+
+  /** Whether MAGNITIDE_TIMING is set, so the UI times its own work too. */
+  timingEnabled: () => invoke<boolean>('timing_enabled'),
+  /** Print a UI timing on stderr, with the backend's. */
+  logTiming: (line: string) => invoke<void>('log_timing', { line }),
 
   /** Books matching `query` (calibre-style search subset), in `sort` order. */
   /** With `field` (a custom field's key), sorted by that instead of `sort`. */
