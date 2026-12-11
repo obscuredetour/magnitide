@@ -20,9 +20,11 @@ pub const MAIN: &str = "main";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const NEW_STYLE: (f64, f64) = (16.0, 24.0);
 
-/// macOS 15 and earlier.
+/// macOS 15 and earlier. Its lights (16pt frames, about 6pt up from the foot
+/// of the strip Tauri sizes to a light plus `y`) sat about 4pt low with the
+/// new style's 24.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const CLASSIC: (f64, f64) = (16.0, 24.0);
+const CLASSIC: (f64, f64) = (16.0, 20.0);
 
 /// The first macOS drawn in the new style.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
