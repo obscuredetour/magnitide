@@ -34,7 +34,11 @@ pub struct LibraryInfo {
     pub uuid: String,
     pub name: String,
     pub created_at: String,
+    /// How many migrations the library has had; above
+    /// [`db::SCHEMA_VERSION`] when a newer Magnitide upgraded it compatibly.
     pub schema_version: u32,
+    /// The oldest schema a Magnitide must understand to open it (see db.rs).
+    pub schema_floor: u32,
     pub book_count: u64,
 }
 
@@ -135,7 +139,9 @@ impl Library {
     }
 
     /// Open an existing library, upgrading its schema if it was made by an
-    /// older Magnitide. Refuses libraries from a newer Magnitide.
+    /// older Magnitide. A library a newer Magnitide upgraded opens as usual,
+    /// read-write, if its changes were additive; otherwise this is
+    /// [`Error::SchemaTooNew`] (see db.rs).
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref();
         if !Self::exists_at(root) {
@@ -153,6 +159,7 @@ impl Library {
     }
 
     pub fn info(&self) -> Result<LibraryInfo> {
+        let versions = db::schema_versions(&self.conn)?;
         let get = |key: &str| -> Result<String> {
             Ok(self
                 .conn
@@ -163,7 +170,8 @@ impl Library {
             uuid: get("uuid")?,
             name: get("name")?,
             created_at: get("created_at")?,
-            schema_version: db::schema_version(&self.conn)?,
+            schema_version: versions.version,
+            schema_floor: versions.floor,
             book_count: self.conn.prepare_cached("SELECT count(*) FROM books")?.query_row([], |r| r.get::<_, i64>(0))?
                 as u64,
         })
@@ -414,7 +422,8 @@ mod tests {
     fn create_then_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let info = Library::create(dir.path(), "Test").unwrap().info().unwrap();
-        assert_eq!((info.name.as_str(), info.book_count, info.schema_version), ("Test", 0, db::SCHEMA_VERSION));
+        assert_eq!((info.name.as_str(), info.book_count), ("Test", 0));
+        assert_eq!((info.schema_version, info.schema_floor), (db::SCHEMA_VERSION, db::SCHEMA_FLOOR));
         assert!(Library::exists_at(dir.path()));
 
         let reopened = Library::open(dir.path()).unwrap().info().unwrap();
@@ -455,15 +464,82 @@ mod tests {
     }
 
     #[test]
-    fn open_refuses_non_libraries_and_newer_schemas() {
+    fn open_refuses_non_libraries_and_libraries_past_its_floor() {
         let dir = tempfile::tempdir().unwrap();
         assert!(matches!(Library::open(dir.path()), Err(Error::NotALibrary(_))));
 
         drop(Library::create(dir.path(), "Test").unwrap());
+        // As a newer Magnitide leaves it after a floor-raising migration.
         let conn = Connection::open(dir.path().join(DB_FILE)).unwrap();
+        conn.execute("UPDATE library_info SET value = ? WHERE key = 'schema_version'", [db::SCHEMA_VERSION + 1])
+            .unwrap();
         conn.pragma_update(None, "user_version", db::SCHEMA_VERSION + 1).unwrap();
         drop(conn);
-        assert!(matches!(Library::open(dir.path()), Err(Error::SchemaTooNew { .. })));
+        let err = Library::open(dir.path()).err().unwrap();
+        assert!(matches!(err, Error::SchemaTooNew { .. }), "{err}");
+        assert!(err.to_string().contains("Update Magnitide to open it"), "{err}");
+    }
+
+    #[test]
+    fn opens_and_writes_a_library_a_newer_magnitide_changed_additively() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Library::create(dir.path(), "Test").unwrap());
+        // As a newer Magnitide leaves it after an additive migration: a new
+        // table and column, the schema version up, the floor where it was.
+        let conn = Connection::open(dir.path().join(DB_FILE)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE future_notes (
+                 book_id INTEGER NOT NULL REFERENCES books (id) ON DELETE CASCADE,
+                 note    TEXT NOT NULL
+             ) STRICT;
+             ALTER TABLE books ADD COLUMN future_flag TEXT;",
+        )
+        .unwrap();
+        conn.execute("UPDATE library_info SET value = ? WHERE key = 'schema_version'", [db::SCHEMA_VERSION + 1])
+            .unwrap();
+        drop(conn);
+
+        let mut lib = Library::open(dir.path()).unwrap();
+        let info = lib.info().unwrap();
+        assert_eq!((info.schema_version, info.schema_floor), (db::SCHEMA_VERSION + 1, db::SCHEMA_FLOOR));
+        let id = lib.add_book(&dispossessed()).unwrap();
+        lib.conn.execute("INSERT INTO future_notes (book_id, note) VALUES (?, 'n')", [id]).unwrap();
+        assert_eq!(lib.book(id).unwrap().title, "The Dispossessed");
+        drop(lib);
+
+        let lib = Library::open(dir.path()).unwrap();
+        let info = lib.info().unwrap();
+        assert_eq!(
+            (info.schema_version, info.schema_floor, info.book_count),
+            (db::SCHEMA_VERSION + 1, db::SCHEMA_FLOOR, 1)
+        );
+        let notes: i64 = lib.conn.query_row("SELECT count(*) FROM future_notes", [], |r| r.get(0)).unwrap();
+        assert_eq!(notes, 1);
+    }
+
+    #[test]
+    fn opens_libraries_from_every_past_version() {
+        for past in 1..=db::SCHEMA_VERSION {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = Connection::open(dir.path().join(DB_FILE)).unwrap();
+            db::make_pre_floor_library(&conn, past);
+            conn.execute_batch(
+                "INSERT INTO library_info (key, value) VALUES ('uuid', 'u'), ('name', 'Old'), ('created_at', 't');
+                 INSERT INTO users (id, name, created_at) VALUES (1, 'local', 't');",
+            )
+            .unwrap();
+            drop(conn);
+
+            let mut lib = Library::open(dir.path()).unwrap();
+            let info = lib.info().unwrap();
+            assert_eq!(
+                (info.name.as_str(), info.schema_version, info.schema_floor),
+                ("Old", db::SCHEMA_VERSION, db::SCHEMA_FLOOR),
+                "from v{past}"
+            );
+            let id = lib.add_book(&dispossessed()).unwrap();
+            assert_eq!(lib.book(id).unwrap().rating, Some(10), "from v{past}");
+        }
     }
 
     #[test]

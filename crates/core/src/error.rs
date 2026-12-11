@@ -10,11 +10,12 @@ pub enum Error {
     #[error("{0} already contains a Magnitide library")]
     AlreadyALibrary(PathBuf),
 
-    /// The library was written by a newer Magnitide; opening it could lose data.
+    /// A newer Magnitide upgraded the library in a way this one can't safely
+    /// work with: its compatibility floor is above the schema this build knows.
     #[error(
-        "this library uses schema version {found}, but this version of Magnitide only understands up to {supported}; update Magnitide to open it"
+        "this library was upgraded by a newer Magnitide (schema version {found}) and needs one that understands at least schema version {floor}; this version understands up to {supported}. Update Magnitide to open it"
     )]
-    SchemaTooNew { found: u32, supported: u32 },
+    SchemaTooNew { found: u32, floor: u32, supported: u32 },
 
     #[error("no book with id {0}")]
     NoSuchBook(i64),
