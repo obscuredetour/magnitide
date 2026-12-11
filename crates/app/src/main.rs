@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod background;
 mod commands;
 mod covers;
 mod custom;
@@ -114,12 +115,20 @@ fn main() {
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        // Start at login (Settings › Library Server); see background.rs.
+        .plugin(tauri_plugin_autostart::Builder::new().arg(background::BACKGROUND_ARG).app_name("Magnitide").build())
         .plugin(covers::allow_on_http())
         .manage(AppState::default())
         .manage(reader::Reader::default())
         .manage(lookup::ReturnedCovers::default())
         .manage(updates::Pending::default())
+        .on_window_event(background::window_event)
         .setup(|app| {
+            // The window starts hidden (tauri.conf.json); a launch at login
+            // with background serving on leaves it so, and opens to the tray.
+            if !background::init(app.handle()) {
+                background::show_window(app.handle());
+            }
             // The sources' keys and the server's password: in the keychain,
             // where any still in their settings files move on this launch
             // (off the main thread: it may ask the user to unlock a
@@ -133,6 +142,9 @@ fn main() {
             std::thread::spawn(move || {
                 tauri::Manager::state::<keys::Secrets>(&handle).warm();
                 server::start_if_enabled(&handle);
+                // The tray, if serving in the background; or the window, if
+                // it opened hidden and the server didn't start.
+                background::refresh(&handle);
             });
             devices::watch(app.handle().clone());
             tauri::Manager::manage(app, plugins::create(app.handle()));
@@ -234,6 +246,9 @@ fn main() {
             commands::convert_books,
             server::server_status,
             server::set_server,
+            background::background_status,
+            background::set_keep_serving,
+            background::set_start_at_login,
             plugins::plugins_status,
             plugins::install_native_plugin,
             plugins::remove_native_plugin,
@@ -268,10 +283,25 @@ fn main() {
         ])
         .build(tauri::generate_context!())
         .expect("error while running Magnitide")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
-                // Library-closed plugins run, and the plugin host shuts down with us.
-                plugins::library_closing(app);
-            }
+        .run(|app, event| match event {
+            // Every quit Magnitide starts (the tray's Quit, ⌘Q, closing the window
+            // when that quits, an update's restart) comes through here.
+            tauri::RunEvent::ExitRequested { .. } => closing(app),
+            // A quit macOS starts (logging out, the Dock icon's Quit) skips
+            // ExitRequested and comes straight here.
+            tauri::RunEvent::Exit => closing(app),
+            // Clicking the Dock icon, or opening the app again, brings back a hidden window.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => background::show_window(app),
+            _ => {}
         });
+}
+
+/// The app is quitting: library-closed plugins run, and the plugin host shuts
+/// down with us. Once, whichever way the quit came.
+fn closing(app: &tauri::AppHandle) {
+    static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !CLOSED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        plugins::library_closing(app);
+    }
 }

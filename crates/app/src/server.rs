@@ -182,6 +182,23 @@ pub fn start_if_enabled(app: &AppHandle) {
     }
 }
 
+/// Whether the settings file has the server on, without reaching the keychain
+/// (for deciding at launch whether to open to the tray; see background.rs).
+pub fn enabled(app: &AppHandle) -> bool {
+    std::fs::read(settings_path(app))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
+        .is_some_and(|s| s.enabled)
+}
+
+/// The port the server listens on, while it's running. Waits while the server
+/// stops: not on the main thread.
+pub fn running_port(app: &AppHandle) -> Option<u16> {
+    let state = app.state::<AppState>();
+    let server = state.server.lock().unwrap_or_else(|e| e.into_inner());
+    server.server.as_ref().map(Server::port)
+}
+
 fn qr_svg(text: &str) -> Option<String> {
     let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
     Some(
@@ -249,6 +266,7 @@ pub async fn set_server(app: AppHandle, enabled: bool, port: u16, password: Opti
         }
         secrets.save(&path, &s)?;
         apply(&app, &s);
+        crate::background::refresh(&app);
         Ok(status(&app))
     })
     .await

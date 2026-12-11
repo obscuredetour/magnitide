@@ -1,11 +1,72 @@
 import { createResource, createSignal, Show } from 'solid-js';
 import TriangleAlert from 'lucide-solid/icons/triangle-alert';
 
-import { api, errorMessage, type ServerStatus } from '../../api';
+import { api, errorMessage, type BackgroundStatus, type ServerStatus } from '../../api';
 import { toast } from '../../toast';
 import { button, Callout, Group, Heading, help, Row, Toggle } from './parts';
 
 const mac = /Mac/.test(navigator.userAgent);
+/** Where the icon that's left when the window closes goes. */
+const tray = mac ? 'menu bar' : 'system tray';
+
+/** Serving with the window closed, and starting at login. */
+function BackgroundSettings() {
+  const [status, { mutate }] = createResource(() => api.backgroundStatus().catch(() => undefined));
+  const [busy, setBusy] = createSignal(false);
+
+  const change = async (set: () => Promise<BackgroundStatus>) => {
+    setBusy(true);
+    try {
+      mutate(await set());
+    } catch (err) {
+      toast(errorMessage(err), { error: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Show when={status()}>
+      {(b) => (
+        <Group title="With the window closed">
+          <Row
+            label="Keep serving when the window is closed"
+            description={
+              <Show
+                when={b().noTray}
+                fallback={`While the library is shared, closing the window leaves it shared, with an icon in the ${tray} to open Magnitide again or quit it.`}
+              >
+                {(why) => <span class="text-danger">{why()}</span>}
+              </Show>
+            }
+          >
+            <Toggle
+              label="Keep serving when the window is closed"
+              checked={b().keepServing && !b().noTray}
+              disabled={busy() || !!b().noTray}
+              onChange={(on) => void change(() => api.setKeepServing(on))}
+            />
+          </Row>
+          <Row
+            label="Start at login"
+            description={
+              b().keepServing && !b().noTray
+                ? `Magnitide starts when you log in. While the library is shared, it starts in the ${tray}, without a window.`
+                : 'Magnitide starts when you log in.'
+            }
+          >
+            <Toggle
+              label="Start at login"
+              checked={b().startAtLogin}
+              disabled={busy()}
+              onChange={(on) => void change(() => api.setStartAtLogin(on))}
+            />
+          </Row>
+        </Group>
+      )}
+    </Show>
+  );
+}
 
 export function ServerSettings() {
   const [status, { mutate }] = createResource(() => api.serverStatus().catch(() => undefined));
@@ -46,7 +107,9 @@ export function ServerSettings() {
   return (
     <>
       <Heading title="Library Server">
-        <p>Shares the open library on your Wi-Fi while Magnitide is running.</p>
+        <p>
+          Shares the open library on your Wi-Fi while Magnitide is running, and if you like, with its window closed.
+        </p>
         <p>
           E-reader web browsers (Kobo’s, Kindle’s, a phone’s) get a simple page to download books from. Reading apps
           such as KOReader can add it as an OPDS catalogue, and sync reading positions through it.
@@ -126,6 +189,7 @@ export function ServerSettings() {
                 </Show>
               </Row>
             </Group>
+            <BackgroundSettings />
             <Show when={s().running && s().url}>
               {(url) => (
                 <Group title="Connecting">
