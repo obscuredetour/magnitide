@@ -19,9 +19,13 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 open = "5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-tauri = { version = "2", features = ["tray-icon"] }
+# tray-icon: the menu-bar / tray icon while serving with the window closed
+# (background.rs); image-png: its macOS template icon.
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 # Start at login (Settings › Library Server); see background.rs.
 tauri-plugin-autostart = "2.7"
+# Launching Magnitide again brings back the running one's window (hidden, say).
+tauri-plugin-single-instance = "2.5"
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = { version = "2", default-features = false }
 tauri-plugin-updater = "2.13"

@@ -225,7 +225,10 @@ one thing it writes is KOReader reading positions, in their own database.
   extra on macOS) shows Magnitide is still serving, with Open Magnitide, the
   address and Quit; on macOS the Dock icon goes while the window is hidden
   (the Accessory activation policy) and the Dock or a relaunch brings the
-  window back. Only the window goes: the library stays open and locked,
+  window back; elsewhere a relaunch does too (tauri-plugin-single-instance:
+  a second copy would find the library locked, so there's only ever one).
+  The macOS icon is a template image (`icons/tray.svg`, the app icon's
+  bars) the menu bar tints. Only the window goes: the library stays open and locked,
   devices, jobs and plugins carry on. "Start at login"
   (tauri-plugin-autostart: a LaunchAgent on macOS, the Run key on Windows,
   an XDG autostart entry on Linux) launches with `--background`, which opens

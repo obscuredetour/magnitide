@@ -108,7 +108,11 @@ fn main() {
     #[cfg(target_os = "linux")]
     glib::set_prgname(Some("Magnitide"));
 
-    let builder = tauri::Builder::default();
+    // First: launching Magnitide while it runs (with its window hidden while
+    // serving, say) brings that window back instead of starting a second copy,
+    // which would find the library locked. macOS does this itself (Reopen).
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| background::show_window(app)));
     #[cfg(target_os = "macos")]
     let builder = builder.menu(menu::build).on_menu_event(menu::handle);
 

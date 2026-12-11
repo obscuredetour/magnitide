@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
+use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Window, WindowEvent};
@@ -259,7 +260,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<Tray> {
                 show_window(tray.app_handle());
             }
         });
-    if let Some(icon) = app.default_window_icon() {
+    // macOS: a template image (icons/tray.svg) it tints for light and dark menu
+    // bars. Elsewhere the app's own colours, which read on any panel.
+    if cfg!(target_os = "macos") {
+        builder = builder.icon(Image::from_bytes(include_bytes!("../icons/tray.png"))?).icon_as_template(true);
+    } else if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
     let icon = builder.build(app)?;
