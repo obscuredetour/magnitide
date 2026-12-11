@@ -83,9 +83,10 @@ My Library/
 
 - **Human-readable layout** (`Author/Title (id)/`), like calibre's, so the
   files stay usable without the app. The id suffix keeps folder names unique.
-- **Schema versioned with numbered migrations** (`PRAGMA user_version`).
-  Each migration runs once, in a transaction; the app refuses to open a
-  library newer than it understands rather than guessing.
+- **Schema versioned with numbered migrations**, with a compatibility floor
+  so apps on different versions can share a library (see Schema versions,
+  below). Each migration runs once, in a transaction; an app refuses a
+  library it can't safely work with rather than guessing.
 - **Multi-user-ready from day one.** Personal data (rating, reading status,
   progress; later shelves and annotations) is keyed by user. The desktop app
   uses a single built-in "local" user; the server will add real accounts.
@@ -118,6 +119,55 @@ My Library/
   rewritten only when they differ from the library, because a rewrite changes
   the fingerprint some reading-progress sync keys on;
   `files.metadata_written_at` records when a file last matched.
+
+### Schema versions
+
+A library records two numbers (`db.rs`):
+
+- the **schema version**, in `library_info` (`schema_version`): how many
+  migrations it has had, so which ones a newer app still has to run;
+- the **compatibility floor**, in `PRAGMA user_version`: the oldest schema an
+  app must understand to open the library at all.
+
+Every migration records the schema version; only those older apps can't
+survive raise the floor (each entry in `MIGRATIONS` says whether it does).
+An app opens a library whose floor it meets even when its schema is newer,
+runs no migrations, leaves both numbers alone and works on it as usual,
+**read-write**. Past the floor it refuses with `SchemaTooNew`, saying the
+library needs a newer Magnitide.
+
+Read-write, not read-only, because releases up to 0.11.0 already behave so:
+they read `user_version` as the schema version, so they open any library at
+5 or below read-write and can't be told otherwise. A rule that relied on
+older apps going read-only would hold only for apps from after it. So a
+migration is **additive** (floor unchanged) only if no write an older app can
+make leaves what it added wrong: new tables whose rows an older app's deletes
+and merges remove only when they should go anyway, and that never block its
+deletes or pruning; new nullable columns that stay true whatever an older app
+does to the rest of the row, such as a cache checked against something older
+apps maintain. Renamed or dropped columns, changed meanings, new constraints
+on old tables and data that must be kept in step with old columns raise it.
+When in doubt, raise it: that costs older apps access; guessing wrong costs
+data.
+
+The floor began at 5, the schema of 0.11.0: those releases run every
+migration above `user_version`, so a library they can open must never
+report less, and libraries they can't must stay refused. So migrations 1–5
+all raise the floor, whatever they'd be on their own merits:
+
+| Migration | On its own merits |
+| --- | --- |
+| 1, initial schema | Raises (there's nothing older). |
+| 2, `files.metadata_written_at` | Raises: an app that doesn't know the column could change a file without clearing it, and a newer one would then trust the file to match the library. |
+| 3, omnibus and more series | Raises: an older app changing a book's series leaves its `series_end` behind on the new one, and `book_more_series` has no `ON DELETE` on `series`, so an older app's pruning of unused series fails while one is used only there. |
+| 4, shelves | Nearly additive: nothing an older app does makes a shelf wrong, but an older app's merge drops the merged-away book from its shelves instead of moving them to the kept one. |
+| 5, reading positions | Raises, for `user_books.device` alone: an older app recording progress from its own reader would leave "on Kobo Libra 2" behind. The fingerprint columns would be additive (rechecked by mtime), and `file_copies` only misses copies an older app hands out. |
+
+A library from before the floor (no `schema_version` in `library_info`) is
+read as being at its `user_version`, and gets the key recorded when opened.
+If a future change needs older apps to read but not write, a separate write
+floor can join the two (as SQLite's own file header and ext4 do); nothing
+needs it yet.
 
 ### calibre libraries
 
@@ -357,3 +407,4 @@ a library file directly.
 | 2026-10-11 | Magnitide updates itself with Tauri's updater, from the latest GitHub release's `latest.json`: signed installers (a key of the release workflow's), checked at launch and daily unless turned off, installed only when asked. Only copies its own installers put there take part: a `.deb` or `.rpm` only while dpkg or rpm owns the program, since Tauri marks the binary with its bundle and the AUR's magnitide-bin repackages the `.deb`; package managers and source builds update their own copies.                                                                                                                                                                                                                                                                  |
 | 2026-10-17 | Metadata-source keys live in the system keychain (macOS Keychain, Windows Credential Manager, the Secret Service on Linux) through the `keyring` crate: one entry per source under `com.magnitide.app`, read once at launch and cached; a key still in the settings file moves over then and the file is rewritten without it. Where no keychain is reachable (a headless or minimal Linux) the keys stay in the owner-only settings file and Settings says so; a `KeyStore` trait with a fake behind it keeps the migration tests off the real keychain. The library server's password goes the same way (`server-password`): any settings file with secrets registers with `Secrets`, which reads its accounts at launch, moves the file's own into the keychain, and strips them when the file is saved. |
 | 2026-10-21 | Synced reading positions are matched to books by fingerprint: the library records its files' KOReader fingerprints (`files.fingerprint`, by mtime) and those of every copy it hands out (`file_copies`: sent to a device with metadata written in, or downloaded from the server, where a Kobo's KEPUB is a fresh file), since a position names only the file the reader opened. The `server` crate reports downloads and saved positions through its `Served`/`Source` traits; the app matches at once and again when a library opens, moving `user_books` on only for a newer position. Reading states travel beside the catalog in the UI, not in `Book`. |
+| 2026-12-11 | The library format has a compatibility floor beside its schema version: `user_version` is the floor, raised only by migrations older apps can't survive, and the full version lives in `library_info.schema_version`. An app opens, read-write, any library whose floor it meets, newer or not, and runs no migrations it doesn't know, so a server and an app on different versions can share a library across additive changes. Read-write because 0.11.0 and earlier already open such libraries so; an additive migration therefore has to be safe against an older app's writes. The floor starts at 5, 0.11.0's schema, which those releases read as the full version. |
