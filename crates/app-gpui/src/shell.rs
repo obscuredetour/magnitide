@@ -127,7 +127,9 @@ impl Shell {
             table.refresh(cx);
             table.delegate().rows.len()
         });
-        self.status = format!("{shown} of {} books · search {} ms", ready.lib.catalog.books.len(), t.elapsed().as_millis()).into();
+        self.status =
+            format!("{shown} of {} books · search {} ms", ready.lib.catalog.books.len(), t.elapsed().as_millis())
+                .into();
         cx.notify();
     }
 

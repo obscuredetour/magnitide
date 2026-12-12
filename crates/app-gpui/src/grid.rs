@@ -66,7 +66,9 @@ impl Shell {
                 }
             };
             let cover = match book.cover_path(&ready.lib.root) {
-                Some(path) => img(path).size_full().object_fit(ObjectFit::Cover).with_fallback(placeholder).into_any_element(),
+                Some(path) => {
+                    img(path).size_full().object_fit(ObjectFit::Cover).with_fallback(placeholder).into_any_element()
+                }
                 None => placeholder(),
             };
             Some(

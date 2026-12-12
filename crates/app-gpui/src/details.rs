@@ -2,9 +2,9 @@
 //! UI carries over. The description is the book's HTML, sanitized as the app
 //! does, drawn by Kit's `TextView`.
 
+use gpui::base::text::TextView;
 use gpui::component::ActiveTheme as _;
 use gpui::*;
-use gpui::base::text::TextView;
 use gpui_rsx::rsx;
 use magnitide_catalog::Book;
 
@@ -33,10 +33,9 @@ impl Shell {
                 </div>
             }
         });
-        let description = book
-            .comments
-            .as_deref()
-            .map(|html| TextView::html(("description", book.id as u64), magnitide_core::html::sanitize(html)).selectable(true));
+        let description = book.comments.as_deref().map(|html| {
+            TextView::html(("description", book.id as u64), magnitide_core::html::sanitize(html)).selectable(true)
+        });
 
         rsx! {
             <div id="details" class="h-full flex-none flex flex-col gap-3 p-4" w={px(DETAILS_W)}
@@ -59,7 +58,8 @@ impl Shell {
 
 /// The label-value lines under the title, leaving out the empty ones.
 fn fields(b: &Book) -> Vec<(&'static str, String)> {
-    let formats = b.formats.iter().map(|f| format!("{} ({})", f.format, file_size(f.size))).collect::<Vec<_>>().join(", ");
+    let formats =
+        b.formats.iter().map(|f| format!("{} ({})", f.format, file_size(f.size))).collect::<Vec<_>>().join(", ");
     [
         ("Series", series_line(b).unwrap_or_default()),
         ("Rating", b.stars().map(stars).unwrap_or_default()),
