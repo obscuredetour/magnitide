@@ -23,7 +23,9 @@ cargo run --release --bin make-test-library -- "<source library>" "<new folder>"
 ```
 
 Each book is copied 500 times with its own id, folder and uuid. The folders hold links: covers
-point to one local copy of the source's covers, formats to the source's files. From a 104-book
+point to one local copy of the source's covers, formats to the source's files. A book's copies
+keep its title, so they sort together; each takes the cover of a different book, so a screenful
+shows many covers rather than one book 500 times. From a 104-book
 library that's 52,000 books, a 125 MB `metadata.db` and about 20 seconds.
 
 ## What it has

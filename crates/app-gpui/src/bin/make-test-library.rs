@@ -12,6 +12,11 @@
 //! each format links to the source's own file. Every book still has a cover
 //! path of its own, so neither app can reuse one decoded cover for 500 books.
 //! Both apps open calibre libraries read-only, so nothing here gets written to.
+//!
+//! The copies of a book keep its title, so sorted by title they sit together.
+//! Each copy takes the cover of a different book (rotating through the
+//! source's covers), so a screenful of them shows many covers, not one book
+//! 500 times. A copy's cover rarely matches its title; that's expected.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,14 +60,17 @@ fn main() -> Result<()> {
 
     let t = Instant::now();
     let step = catalog.books.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+    // The source books whose covers were copied, to rotate through.
+    let with_covers: Vec<i64> =
+        catalog.books.iter().map(|b| b.id).filter(|id| covers.join(format!("{id}.jpg")).is_file()).collect();
     let mut books = Vec::with_capacity(catalog.books.len() * copies);
-    for n in 0..copies as i64 {
-        for b in &catalog.books {
-            let id = b.id + n * step;
-            // A cover the source lists but doesn't have stays missing in the copies.
-            let has_cover = b.has_cover && covers.join(format!("{}.jpg", b.id)).is_file();
-            let copy = Book { id, path: copy_path(&b.path, id), uuid: None, has_cover, ..b.clone() };
-            link_files(b, &copy, &source_root, &covers, &out)?;
+    for n in 0..copies {
+        for (i, b) in catalog.books.iter().enumerate() {
+            let id = b.id + n as i64 * step;
+            // Books without a cover stay without one, so the share of them is the source's.
+            let cover = (b.has_cover && !with_covers.is_empty()).then(|| with_covers[(i + n) % with_covers.len()]);
+            let copy = Book { id, path: copy_path(&b.path, id), uuid: None, has_cover: cover.is_some(), ..b.clone() };
+            link_files(b, &copy, cover, &source_root, &covers, &out)?;
             books.push(copy);
         }
     }
@@ -99,11 +107,19 @@ fn copy_path(path: &str, id: i64) -> String {
     format!("{author}/{title} ({id})")
 }
 
-fn link_files(source: &Book, copy: &Book, source_root: &Path, covers: &Path, out: &Path) -> Result<()> {
+/// Link `copy`'s folder to its files: the cover of source book `cover`, and `source`'s formats.
+fn link_files(
+    source: &Book,
+    copy: &Book,
+    cover: Option<i64>,
+    source_root: &Path,
+    covers: &Path,
+    out: &Path,
+) -> Result<()> {
     let dir = copy.dir(out);
     fs::create_dir_all(&dir)?;
-    if copy.has_cover {
-        symlink(&covers.join(format!("{}.jpg", source.id)), &dir.join("cover.jpg"))?;
+    if let Some(cover) = cover {
+        symlink(&covers.join(format!("{cover}.jpg")), &dir.join("cover.jpg"))?;
     }
     for f in &source.formats {
         symlink(&source.format_path(source_root, f), &copy.format_path(out, f))?;
