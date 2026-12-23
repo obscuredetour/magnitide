@@ -1,5 +1,5 @@
 // The reading log: when books were read and for how long, as e-readers
-// recorded it (KOReader's statistics so far; see reading_log.rs). Rust hands
+// recorded it (KOReader's statistics, Kobalt's sessions; see reading_log.rs). Rust hands
 // over every session; the totals here are worked out in the local time zone,
 // so a day is the reader's own day.
 
@@ -117,7 +117,7 @@ export function totalsLine(t: BookTotals): string {
   return `${duration(t.secs)} read over ${plural(t.days, 'day', 'days')}`;
 }
 
-/** Pick a KOReader statistics file and take it into the log. */
+/** Pick KOReader's statistics file or Kobalt's database and take it into the log. */
 export async function importStatisticsFile(): Promise<void> {
   const path = await api.chooseStatisticsFile();
   if (!path) return;

@@ -119,7 +119,7 @@ export function ReadingLog() {
       <header class="flex flex-none items-center gap-3 border-b border-line px-6 py-4">
         <h2 class="flex-1 font-serif text-xl font-semibold">Reading Log</h2>
         <button class={secondaryButton} onClick={() => void importStatisticsFile()}>
-          Import KOReader Statistics…
+          Import from a File…
         </button>
         <button
           class="grid size-8 cursor-pointer place-items-center rounded-control text-muted hover:bg-hover hover:text-fg"
@@ -137,9 +137,9 @@ export function ReadingLog() {
           <div class="m-auto max-w-md px-6 text-center text-sm text-muted">
             <p class="mb-2 text-fg">No reading recorded yet.</p>
             <p>
-              Plug in an e-reader with KOReader on it and its reading statistics are read as it connects. From a tablet
-              or a backup, import KOReader’s <span class="select-text">settings/statistics.sqlite3</span> with the
-              button above.
+              Plug in an e-reader with KOReader or Kobalt on it and what they recorded is read as it connects. From a
+              tablet or a backup, import KOReader’s <span class="select-text">settings/statistics.sqlite3</span> or
+              Kobalt’s <span class="select-text">kobalt.sqlite</span> with the button above.
             </p>
           </div>
         }
@@ -187,9 +187,12 @@ export function ReadingLog() {
                               </span>
                             </Show>
                           </span>
-                          <span class="flex-none text-xs text-faint tabular-nums">
-                            {plural(e.pages, 'page', 'pages')}
-                          </span>
+                          {/* Not every reader counts pages (Kobalt doesn't). */}
+                          <Show when={e.pages}>
+                            <span class="flex-none text-xs text-faint tabular-nums">
+                              {plural(e.pages, 'page', 'pages')}
+                            </span>
+                          </Show>
                           <span class="w-16 flex-none text-right text-muted tabular-nums">{duration(e.secs)}</span>
                         </li>
                       )}

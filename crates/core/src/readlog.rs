@@ -5,18 +5,20 @@
 //!
 //! The unit is a session: one sitting with one book. Each kind of reader
 //! records reading its own way, so each has an importer that turns what it
-//! keeps into sessions ([`koreader`] reads KOReader's page-by-page
-//! statistics). A book is known by the reader's fingerprint of the file it
-//! opened ([`crate::fingerprint`]) where the reader gives one, with its
-//! title and authors kept beside it for books no fingerprint finds.
+//! keeps into sessions ([`koreader`] puts them together from KOReader's
+//! page-by-page statistics; [`kobalt`] takes the sessions Kobalt keeps). A
+//! book is known by KOReader's fingerprint of the file that was opened
+//! ([`crate::fingerprint`]) where there is one, whichever reader it was,
+//! with its title and authors kept beside it for books no fingerprint finds.
 //!
 //! Importing the same file again changes nothing, and reading a device has
-//! since forgotten stays: an import replaces only the stored sessions that
+//! since forgotten stays: an import replaces only the session a reader
+//! names again, or, from a reader that names none, the stored sessions that
 //! overlap the ones it brings (a sitting that went on after the last import
 //! is the same sitting, longer).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use magnitide_catalog::matching::{author_similarity, normalize_title};
 use magnitide_catalog::{BookId, Catalog};
@@ -25,6 +27,7 @@ use serde::Serialize;
 
 use crate::error::Result;
 
+pub mod kobalt;
 pub mod koreader;
 
 /// The store's schema version (`PRAGMA user_version`).
@@ -36,18 +39,21 @@ const SCHEMA: i64 = 1;
 #[serde(rename_all = "lowercase")]
 pub enum Source {
     KoReader,
+    Kobalt,
 }
 
 impl Source {
     fn as_str(self) -> &'static str {
         match self {
             Source::KoReader => "koreader",
+            Source::Kobalt => "kobalt",
         }
     }
 
     fn parse(s: &str) -> Option<Self> {
         match s {
             "koreader" => Some(Source::KoReader),
+            "kobalt" => Some(Source::Kobalt),
             _ => None,
         }
     }
@@ -65,6 +71,9 @@ pub struct Document {
 /// One sitting with a book, as an importer made it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewSession {
+    /// The reader's own name for the session, where it gives each one (a
+    /// session seen again is then that one, whatever else changed).
+    pub id: Option<String>,
     /// Seconds since the epoch (UTC).
     pub started: i64,
     pub ended: i64,
@@ -157,6 +166,8 @@ impl ReadingLog {
                      id             INTEGER PRIMARY KEY,
                      document_id    INTEGER NOT NULL REFERENCES documents (id) ON DELETE CASCADE,
                      source         TEXT NOT NULL,
+                     -- The reader's own id for the session, if it has one.
+                     external_id    TEXT,
                      device         TEXT,
                      -- Seconds since the epoch.
                      started        INTEGER NOT NULL,
@@ -168,6 +179,8 @@ impl ReadingLog {
                  ) STRICT;
                  CREATE INDEX sessions_started ON sessions (started);
                  CREATE INDEX sessions_document ON sessions (document_id, started);
+                 CREATE UNIQUE INDEX sessions_external ON sessions (source, external_id)
+                     WHERE external_id IS NOT NULL;
                  PRAGMA user_version = 1;
                  COMMIT;",
             )?;
@@ -175,9 +188,10 @@ impl ReadingLog {
         Ok(Self { conn })
     }
 
-    /// Add what a reader recorded. Sessions already stored for the same book
-    /// from the same kind of reader that overlap an incoming one give way to
-    /// it; the rest stay.
+    /// Add what a reader recorded. A session the reader names itself
+    /// replaces the one stored under that name; for the rest, sessions
+    /// already stored for the same book from the same kind of reader that
+    /// overlap an incoming one give way to it. Everything else stays.
     pub fn import(
         &mut self,
         source: Source,
@@ -194,25 +208,47 @@ impl ReadingLog {
             report.sessions += sessions.len();
             let id = document_id(&tx, document)?;
             for s in sessions {
-                // The same sitting as last time (or that one grown) isn't new.
-                let known: bool = tx.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM sessions
-                     WHERE document_id = ?1 AND source = ?2 AND started <= ?4 AND ended >= ?3)",
-                    params![id, source.as_str(), s.started, s.ended],
-                    |r| r.get(0),
-                )?;
-                report.added += usize::from(!known);
+                if let Some(external) = &s.id {
+                    // It stays with the book it was first filed under: the
+                    // reader may name that book less well next time (its file
+                    // gone from the device, say).
+                    let updated = tx.execute(
+                        "UPDATE sessions SET device = ?3, started = ?4, ended = ?5, active_secs = ?6, pages = ?7,
+                           start_progress = ?8, end_progress = ?9
+                         WHERE source = ?1 AND external_id = ?2",
+                        params![
+                            source.as_str(),
+                            external,
+                            device,
+                            s.started,
+                            s.ended,
+                            s.active_secs,
+                            s.pages,
+                            s.start_progress,
+                            s.end_progress
+                        ],
+                    )?;
+                    if updated > 0 {
+                        continue;
+                    }
+                } else {
+                    // The same sitting as last time (or that one grown) isn't new.
+                    let overlapping = tx.execute(
+                        "DELETE FROM sessions WHERE document_id = ?1 AND source = ?2 AND external_id IS NULL
+                           AND started <= ?4 AND ended >= ?3",
+                        params![id, source.as_str(), s.started, s.ended],
+                    )?;
+                    report.added += usize::from(overlapping == 0);
+                }
+                report.added += usize::from(s.id.is_some());
                 tx.execute(
-                    "DELETE FROM sessions WHERE document_id = ?1 AND source = ?2 AND started <= ?4 AND ended >= ?3",
-                    params![id, source.as_str(), s.started, s.ended],
-                )?;
-                tx.execute(
-                    "INSERT INTO sessions
-                       (document_id, source, device, started, ended, active_secs, pages, start_progress, end_progress)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT INTO sessions (document_id, source, external_id, device, started, ended, active_secs,
+                       pages, start_progress, end_progress)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     params![
                         id,
                         source.as_str(),
+                        s.id,
                         device,
                         s.started,
                         s.ended,
@@ -279,6 +315,44 @@ impl ReadingLog {
         }
         Ok(sessions)
     }
+}
+
+/// A private copy of a reader's database, to read in place of the one on
+/// the device: nothing there is opened or changed, and nothing the reader
+/// is doing is in the way. With the journal beside it, if there is one, so
+/// what was committed last is in the copy too. Removed when dropped.
+pub(crate) struct Snapshot {
+    dir: PathBuf,
+    pub(crate) file: PathBuf,
+}
+
+impl Snapshot {
+    pub(crate) fn of(path: &Path) -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!("magnitide-reading-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let snapshot = Self { file: dir.join("reader.sqlite"), dir };
+        std::fs::copy(path, &snapshot.file)?;
+        for journal in ["-wal", "-journal"] {
+            let mut beside = path.as_os_str().to_owned();
+            beside.push(journal);
+            if Path::new(&beside).is_file() {
+                std::fs::copy(&beside, snapshot.dir.join(format!("reader.sqlite{journal}")))?;
+            }
+        }
+        Ok(snapshot)
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The columns `table` has in `conn`'s database (none if it isn't there).
+pub(crate) fn columns(conn: &Connection, table: &str) -> Result<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    Ok(stmt.query_map([table], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The stored book `document` is, adding it if it's new. A fingerprint
@@ -356,6 +430,7 @@ mod tests {
 
     fn sitting(started: i64, ended: i64) -> NewSession {
         NewSession {
+            id: None,
             started,
             ended,
             active_secs: ended - started,

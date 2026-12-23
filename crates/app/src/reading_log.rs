@@ -2,16 +2,16 @@
 //! software on e-readers recorded it (see `magnitide_core::readlog`). It's
 //! the app's, in its own small database, beside the synced positions.
 //!
-//! A connected e-reader with KOReader on it has its statistics read as it's
-//! plugged in; a statistics file from anywhere else (a tablet, a backup) can
-//! be imported by hand. Sessions are matched to the open library's books
+//! A connected e-reader with KOReader or Kobalt on it has what they recorded
+//! read as it's plugged in; KOReader's statistics file or Kobalt's database
+//! from anywhere else (a tablet, a backup) can be imported by hand. Sessions are matched to the open library's books
 //! each time the log is asked for, so they follow library switches.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use magnitide_core::devices::Scan;
-use magnitide_core::readlog::{self, LogImport, ReadingLog, Session, Source, koreader};
+use magnitide_core::readlog::{self, LogImport, ReadingLog, Session, Source, kobalt, koreader};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use ts_rs::TS;
@@ -51,23 +51,34 @@ fn log_path(app: &AppHandle) -> Result<PathBuf, String> {
     app.path().app_data_dir().map(|d| d.join("reading-log.sqlite")).map_err(|e| e.to_string())
 }
 
-/// Read a KOReader statistics file into the log. Blocking.
-fn import_koreader(app: &AppHandle, file: &Path, device: Option<&str>) -> Result<LogImport, String> {
-    let books = koreader::read(file).map_err(|e| e.to_string())?;
+/// Read a reader's own record of reading into the log: Kobalt's database,
+/// or else KOReader's statistics file. `device` is where it came from, when
+/// that's a connected e-reader. Blocking.
+fn import_file(app: &AppHandle, file: &Path, device: Option<&Scan>) -> Result<LogImport, String> {
+    let (source, books) = if kobalt::is_database(file) {
+        (Source::Kobalt, kobalt::read(file, device.map(|s| s.device.root.as_path())))
+    } else {
+        (Source::KoReader, koreader::read(file))
+    };
+    let books = books.map_err(|e| e.to_string())?;
     let mut log = ReadingLog::open(&log_path(app)?).map_err(|e| e.to_string())?;
-    let report = log.import(Source::KoReader, device, &books).map_err(|e| e.to_string())?;
-    if report.added > 0 {
+    let name = device.map(|s| s.device.name.as_str());
+    let report = log.import(source, name, &books).map_err(|e| e.to_string())?;
+    // A session that only went on isn't new, but its time is.
+    if report.sessions > 0 {
         let _ = app.emit(READING_LOG_CHANGED_EVENT, ());
     }
     Ok(report)
 }
 
-/// A device was just connected: take in what its reading software recorded.
-/// Blocking (on the device watcher's thread).
+/// A device was just connected: take in what its reading software recorded
+/// (KOReader's, Kobalt's, or both). Blocking (on the device watcher's thread).
 pub fn device_connected(app: &AppHandle, scan: &Scan) {
-    let Some(file) = koreader::statistics_on(&scan.device.root) else { return };
-    if let Err(e) = import_koreader(app, &file, Some(&scan.device.name)) {
-        eprintln!("reading KOReader's statistics on {}: {e}", scan.device.name);
+    let root = &scan.device.root;
+    for file in [koreader::statistics_on(root), kobalt::database_on(root)].into_iter().flatten() {
+        if let Err(e) = import_file(app, &file, Some(scan)) {
+            eprintln!("reading {} on {}: {e}", file.display(), scan.device.name);
+        }
     }
 }
 
@@ -104,10 +115,11 @@ pub async fn reading_log(app: AppHandle, state: State<'_, AppState>) -> CmdResul
     .map_err(|e: magnitide_core::Error| e.to_string())
 }
 
-/// Import a KOReader statistics file (`statistics.sqlite3`) picked by hand.
+/// Import a file picked by hand: KOReader's statistics (`statistics.sqlite3`)
+/// or Kobalt's database (`kobalt.sqlite`).
 #[tauri::command]
 pub async fn import_reading_statistics(app: AppHandle, path: String) -> CmdResult<LogImport> {
-    tauri::async_runtime::spawn_blocking(move || import_koreader(&app, Path::new(&path), None))
+    tauri::async_runtime::spawn_blocking(move || import_file(&app, Path::new(&path), None))
         .await
         .map_err(|e| e.to_string())?
 }

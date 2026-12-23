@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
-use super::{Document, NewSession};
+use super::{Document, NewSession, Snapshot, columns};
 use crate::error::{Error, Result};
 
 /// Longer than this between pages, and it's another sitting (seconds).
@@ -42,39 +42,11 @@ pub fn statistics_on(root: &Path) -> Option<PathBuf> {
 
 /// Every book with reading in the statistics file at `path`, and its sessions.
 pub fn read(path: &Path) -> Result<Vec<(Document, Vec<NewSession>)>> {
-    let copy = Copy::of(path)?;
+    let copy = Snapshot::of(path)?;
     let conn = Connection::open(&copy.file)?;
     let result = read_from(&conn);
     drop(conn);
     result
-}
-
-/// A private copy of the statistics file, removed when dropped.
-struct Copy {
-    dir: PathBuf,
-    file: PathBuf,
-}
-
-impl Copy {
-    fn of(path: &Path) -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!("magnitide-statistics-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir)?;
-        let copy = Self { file: dir.join("statistics.sqlite3"), dir };
-        std::fs::copy(path, &copy.file)?;
-        // What KOReader committed but hasn't folded into the file yet.
-        let mut wal = path.as_os_str().to_owned();
-        wal.push("-wal");
-        if Path::new(&wal).is_file() {
-            std::fs::copy(&wal, copy.dir.join("statistics.sqlite3-wal"))?;
-        }
-        Ok(copy)
-    }
-}
-
-impl Drop for Copy {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 fn unrecognised(why: &str) -> Error {
@@ -85,13 +57,12 @@ fn read_from(conn: &Connection) -> Result<Vec<(Document, Vec<NewSession>)>> {
     // Not a database at all fails here.
     let version: i64 =
         conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|_| unrecognised("not a database"))?;
-    for (table, columns) in [
+    for (table, needed) in [
         ("book", &["id", "title", "authors", "md5"][..]),
         ("page_stat_data", &["id_book", "page", "start_time", "duration", "total_pages"][..]),
     ] {
-        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
-        let have: HashSet<String> = stmt.query_map([table], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        if let Some(missing) = columns.iter().find(|c| !have.contains(**c)) {
+        let have = columns(conn, table)?;
+        if let Some(missing) = needed.iter().find(|c| !have.contains(**c)) {
             return Err(unrecognised(&if version < OLDEST_SCHEMA {
                 format!("its format, {version}, is from before KOReader 2020.10")
             } else {
@@ -192,6 +163,7 @@ impl Sitting {
 
     fn finish(self) -> NewSession {
         NewSession {
+            id: None,
             started: self.started,
             ended: self.ended,
             // Pages timed over one another (a clock set back) can't add up to more than the sitting.
@@ -285,6 +257,7 @@ pub(crate) mod tests {
             sittings,
             &[
                 NewSession {
+                    id: None,
                     started: 1_000,
                     ended: 1_230 + GAP + 40,
                     active_secs: 220,
@@ -293,6 +266,7 @@ pub(crate) mod tests {
                     end_progress: Some(0.12),
                 },
                 NewSession {
+                    id: None,
                     started: 1_230 + GAP + 40 + GAP + 1,
                     ended: 1_230 + GAP + 40 + GAP + 51,
                     active_secs: 50,
