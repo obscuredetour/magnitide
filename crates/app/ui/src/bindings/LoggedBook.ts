@@ -15,4 +15,12 @@ bookId: number | null,
 /**
  * As the reader had them.
  */
-title: string, authors: Array<string>, };
+title: string, authors: Array<string>, 
+/**
+ * How far through it the reader last was (0–100), where it said.
+ */
+percent: number | null, 
+/**
+ * How long the reader itself reckons the rest will take (seconds).
+ */
+leftSecs: number | null, };

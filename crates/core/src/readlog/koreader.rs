@@ -97,6 +97,9 @@ fn read_from(conn: &Connection) -> Result<Vec<(Document, Vec<NewSession>)>> {
                 fingerprint: md5.map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()),
                 title: title.unwrap_or_default().trim().to_owned(),
                 authors,
+                // Each session says how far it got; the book itself doesn't.
+                percent: None,
+                left_secs: None,
             },
         );
     }
@@ -250,7 +253,9 @@ pub(crate) mod tests {
             &Document {
                 fingerprint: Some("abc123".into()),
                 title: "Dune".into(),
-                authors: vec!["Frank Herbert".into()]
+                authors: vec!["Frank Herbert".into()],
+                percent: None,
+                left_secs: None,
             }
         );
         assert_eq!(

@@ -21,8 +21,8 @@ import { ConfirmHost } from './confirm';
 import { TopBar } from './components/TopBar';
 import { selectedInOrder, shownItems, watchDevices } from './devices';
 import { watchReading } from './reading';
-import { logOpen, watchReadingLog } from './readingLog';
-import { ReadingLog } from './components/ReadingLog';
+import { watchReadingLog } from './readingLog';
+import { ReadingPage } from './components/ReadingPage';
 import {
   detailsOpen,
   items,
@@ -47,7 +47,7 @@ import { Toast } from './toast';
 import { deleteBooks } from './transfer';
 import { loadThemeAddons } from './theme';
 import { scheduleUpdateChecks } from './updates';
-import { coverSize, setViewMode, sidebarOpen, viewMode } from './view';
+import { coverSize, page, readingPageShown, setPage, setViewMode, sidebarOpen, viewMode } from './view';
 import { resetZoom, stepZoom } from './zoom';
 import { drag, dragJustEnded, startBookDrag } from './bookDrag';
 import { addToShelf, newShelfFor, refreshShelves, shelves } from './shelves';
@@ -144,17 +144,26 @@ export function App() {
 
     if ((e.key === '/' && !inField) || (e.key === 'f' && cmd)) {
       e.preventDefault();
+      // Searching is of the library's books.
+      setPage('library');
       searchInput?.focus();
       searchInput?.select();
       return;
     }
-    // ⌘1 / ⌘2 switch views, as in Finder.
+    // ⌘1 / ⌘2 switch views, as in Finder; ⌘3 is the Reading page.
     if (cmd && (e.key === '1' || e.key === '2')) {
       e.preventDefault();
       setViewMode(e.key === '1' ? 'grid' : 'table');
+      setPage('library');
       return;
     }
-    if (inField) return;
+    if (cmd && e.key === '3' && readingPageShown()) {
+      e.preventDefault();
+      setPage('reading');
+      return;
+    }
+    // The rest act on books, which the Reading page doesn't show.
+    if (inField || page() === 'reading') return;
 
     const id = selectedId();
     if (e.key === 'a' && cmd) {
@@ -252,7 +261,11 @@ export function App() {
           <main class="fixed inset-x-0 top-(--topbar-h) bottom-(--statusbar-h) flex flex-col">
             <UpdateBanner />
             <NetworkWarning />
-            <div class="relative flex min-h-0 flex-1">
+            <Show when={page() === 'reading'}>
+              <ReadingPage />
+            </Show>
+            {/* Kept while the Reading page shows (hidden, not unmounted), so the books are where they were on the way back. */}
+            <div class="relative flex min-h-0 flex-1" classList={{ hidden: page() === 'reading' }}>
               <Show when={sidebarOpen()}>
                 <Sidebar />
               </Show>
@@ -311,9 +324,6 @@ export function App() {
       </Show>
       <Show when={settingsOpen()}>
         <SettingsDialog section={settingsSection()} onClose={() => setSettingsOpen(false)} />
-      </Show>
-      <Show when={logOpen()}>
-        <ReadingLog />
       </Show>
       <Show when={reading()} keyed>
         {(id) => <ComicViewer id={id} />}

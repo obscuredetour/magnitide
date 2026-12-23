@@ -1,7 +1,18 @@
-import { createSignal, For } from 'solid-js';
+import { createSignal, For, Show } from 'solid-js';
 
 import { keys } from '../../keys';
-import { setSeriesBadges, setToolbarLayout, setViewMode, seriesBadges, toolbarLayout, viewMode } from '../../view';
+import {
+  readingPageShown,
+  setReadingPageShown,
+  setSeriesBadges,
+  setStartPage,
+  setToolbarLayout,
+  setViewMode,
+  seriesBadges,
+  startPage,
+  toolbarLayout,
+  viewMode,
+} from '../../view';
 import { resetZoom, tryZoom, ZOOM_STEPS, zoom, zoomLabel } from '../../zoom';
 import { CoverSizeSlider } from '../CoverSizeSlider';
 import { button, Group, Heading, Row, Segmented, Toggle } from './parts';
@@ -69,6 +80,26 @@ export function Appearance() {
             onChange={setToolbarLayout}
           />
         </Row>
+        <Row
+          label="Reading page"
+          description={`When you read and for how long, as your e-readers recorded it: Reading in the toolbar, or ${keys('mod+3')}.`}
+        >
+          <Toggle label="Reading page" checked={readingPageShown()} onChange={setReadingPageShown} />
+        </Row>
+        <Show when={readingPageShown()}>
+          <Row label="Open to" description="What the window shows when Magnitide starts.">
+            <Segmented
+              label="Open to"
+              value={startPage()}
+              options={[
+                ['library', 'Library'],
+                ['reading', 'Reading'],
+                ['last', 'Last Shown'],
+              ]}
+              onChange={setStartPage}
+            />
+          </Row>
+        </Show>
       </Group>
 
       <Group title="Books">

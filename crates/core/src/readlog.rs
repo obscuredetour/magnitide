@@ -33,7 +33,7 @@ pub mod kobo;
 pub mod koreader;
 
 /// The store's schema version (`PRAGMA user_version`).
-const SCHEMA: i64 = 1;
+const SCHEMA: i64 = 3;
 
 /// What recorded a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -72,6 +72,11 @@ pub struct Document {
     pub fingerprint: Option<String>,
     pub title: String,
     pub authors: Vec<String>,
+    /// How far through it the reader last was (0–100), where it says.
+    pub percent: Option<u8>,
+    /// How long the reader itself reckons the rest will take (seconds),
+    /// where it keeps such a figure.
+    pub left_secs: Option<u32>,
 }
 
 /// One sitting with a book, as an importer made it.
@@ -191,6 +196,24 @@ impl ReadingLog {
                  COMMIT;",
             )?;
         }
+        if version < 2 {
+            conn.execute_batch(
+                "BEGIN;
+                 -- How far through the book its reader last was, 0 to 100.
+                 ALTER TABLE documents ADD COLUMN percent INTEGER;
+                 PRAGMA user_version = 2;
+                 COMMIT;",
+            )?;
+        }
+        if version < 3 {
+            conn.execute_batch(
+                "BEGIN;
+                 -- How long the reader reckons the rest of the book will take, in seconds.
+                 ALTER TABLE documents ADD COLUMN left_secs INTEGER;
+                 PRAGMA user_version = 3;
+                 COMMIT;",
+            )?;
+        }
         Ok(Self { conn })
     }
 
@@ -295,7 +318,9 @@ impl ReadingLog {
 
     /// Every book the log has reading for.
     pub fn documents(&self) -> Result<Vec<StoredDocument>> {
-        let mut stmt = self.conn.prepare("SELECT id, fingerprint, title, authors FROM documents ORDER BY id")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, fingerprint, title, authors, percent, left_secs FROM documents ORDER BY id")?;
         let rows = stmt.query_map([], |r| {
             let fingerprint: String = r.get(1)?;
             let authors: String = r.get(3)?;
@@ -305,6 +330,8 @@ impl ReadingLog {
                     fingerprint: Some(fingerprint).filter(|f| !f.is_empty()),
                     title: r.get(2)?,
                     authors: authors.lines().map(str::to_owned).collect(),
+                    percent: r.get(4)?,
+                    left_secs: r.get(5)?,
                 },
             })
         })?;
@@ -413,15 +440,20 @@ fn document_id(tx: &rusqlite::Transaction<'_>, document: &Document) -> Result<i6
         tx.query_row("SELECT id FROM documents WHERE fingerprint = ?1", [fingerprint], |r| r.get(0)).optional()?
     };
     if let Some(id) = found {
+        // A reader that doesn't say how far it is leaves what another said.
+        // One that does says how long is left too, or that it doesn't know:
+        // a figure from before would be for where the book was then.
         tx.execute(
-            "UPDATE documents SET title = ?1, authors = ?2 WHERE id = ?3",
-            params![document.title, authors, id],
+            "UPDATE documents SET title = ?1, authors = ?2, percent = coalesce(?4, percent),
+               left_secs = CASE WHEN ?4 IS NULL THEN left_secs ELSE ?5 END
+             WHERE id = ?3",
+            params![document.title, authors, id, document.percent, document.left_secs],
         )?;
         return Ok(id);
     }
     tx.execute(
-        "INSERT INTO documents (fingerprint, title, authors) VALUES (?1, ?2, ?3)",
-        params![fingerprint, document.title, authors],
+        "INSERT INTO documents (fingerprint, title, authors, percent, left_secs) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![fingerprint, document.title, authors, document.percent, document.left_secs],
     )?;
     Ok(tx.last_insert_rowid())
 }
@@ -466,7 +498,13 @@ mod tests {
     use super::*;
 
     fn doc(fingerprint: Option<&str>, title: &str, author: &str) -> Document {
-        Document { fingerprint: fingerprint.map(str::to_owned), title: title.into(), authors: vec![author.into()] }
+        Document {
+            fingerprint: fingerprint.map(str::to_owned),
+            title: title.into(),
+            authors: vec![author.into()],
+            percent: None,
+            left_secs: None,
+        }
     }
 
     fn sitting(started: i64, ended: i64) -> NewSession {
@@ -523,6 +561,42 @@ mod tests {
     }
 
     #[test]
+    fn how_far_a_reader_was_is_kept_until_another_says() {
+        let mut log = ReadingLog::in_memory().unwrap();
+        let dune = |percent, left_secs| Document { percent, left_secs, ..doc(Some("abc"), "Dune", "Frank Herbert") };
+        let far = |log: &ReadingLog| {
+            let d = &log.documents().unwrap()[0].document;
+            (d.percent, d.left_secs)
+        };
+        log.import(Source::Kobo, None, &[(dune(Some(40), Some(7_200)), vec![sitting(1_000, 1_600)])]).unwrap();
+        assert_eq!(far(&log), (Some(40), Some(7_200)));
+        // KOReader's statistics don't say.
+        log.import(Source::KoReader, None, &[(dune(None, None), vec![sitting(5_000, 5_600)])]).unwrap();
+        assert_eq!(far(&log), (Some(40), Some(7_200)));
+        // Further on, with no word on what's left: the old figure doesn't stand.
+        log.import(Source::Kobalt, None, &[(dune(Some(55), None), vec![sitting(9_000, 9_600)])]).unwrap();
+        assert_eq!(far(&log), (Some(55), None));
+    }
+
+    #[test]
+    fn a_log_from_before_percents_gains_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("log.sqlite");
+        drop(ReadingLog::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE documents DROP COLUMN percent; ALTER TABLE documents DROP COLUMN left_secs;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO documents (fingerprint, title, authors) VALUES ('abc', 'Dune', '')", []).unwrap();
+        drop(conn);
+        let log = ReadingLog::open(&path).unwrap();
+        let dune = &log.documents().unwrap()[0].document;
+        assert_eq!((dune.percent, dune.left_secs), (None, None));
+    }
+
+    #[test]
     fn a_newer_log_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("log.sqlite");
@@ -553,7 +627,16 @@ mod tests {
             stored(1, doc(Some("sent-copy"), "Dune", "Frank Herbert")),
             stored(2, doc(Some("unknown"), "Dune", "Herbert, Frank")),
             stored(3, doc(None, "Dune", "Somebody Else")),
-            stored(4, Document { fingerprint: None, title: "Hyperion".into(), authors: vec![] }),
+            stored(
+                4,
+                Document {
+                    fingerprint: None,
+                    title: "Hyperion".into(),
+                    authors: vec![],
+                    percent: None,
+                    left_secs: None,
+                },
+            ),
             stored(5, doc(None, "Not Here", "Nobody")),
         ];
         assert_eq!(

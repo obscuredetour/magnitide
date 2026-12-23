@@ -1,5 +1,4 @@
 import { createResource, createSignal, For, Show } from 'solid-js';
-import CalendarDays from 'lucide-solid/icons/calendar-days';
 import LibraryBig from 'lucide-solid/icons/library-big';
 import Plus from 'lucide-solid/icons/plus';
 import SquareLibrary from 'lucide-solid/icons/square-library';
@@ -9,7 +8,6 @@ import { drag } from '../bookDrag';
 import { editRevision, library, query } from '../library';
 import { formatSize } from '../sizes';
 import { plural } from '../writeback';
-import { setLogOpen } from '../readingLog';
 import { setSidebarMode, sidebarMode } from '../browse';
 import { activeShelf, createShelf, deleteShelf, makeShelvesFrom, renameShelf, shelves, showShelf } from '../shelves';
 import { Browse } from './Browse';
@@ -82,11 +80,6 @@ export function Sidebar() {
         <Icon of={LibraryBig} class="text-muted" />
         <span class="min-w-0 flex-1 truncate">All Books</span>
         <span class="text-xs text-faint tabular-nums">{library()?.bookCount.toLocaleString()}</span>
-      </button>
-      {/* When you read and for how long, as your e-readers recorded it. */}
-      <button class={row} aria-haspopup="dialog" onClick={() => setLogOpen(true)}>
-        <Icon of={CalendarDays} class="text-muted" />
-        <span class="min-w-0 flex-1 truncate">Reading Log</span>
       </button>
 
       <Show when={sidebarMode() === 'browse'}>

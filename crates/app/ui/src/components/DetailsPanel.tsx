@@ -5,7 +5,7 @@ import Pencil from 'lucide-solid/icons/pencil';
 
 import { api, type BookDetails, type CustomDetail, errorMessage, fileManagerName, type MatchedBy } from '../api';
 import { openEditor } from '../editor';
-import { DETAILS_WIDTH, detailsWidth, setDetailsWidth } from '../view';
+import { DETAILS_WIDTH, detailsWidth, readingPageShown, setDetailsWidth, setPage } from '../view';
 import { editRevision, library, openBook, search, setSelectedId } from '../library';
 import { byComicOrder, COMIC_GROUP, COMIC_KEY, customFields, formatCustom, isComicFormat } from '../fields';
 import { readComic } from '../viewer';
@@ -14,7 +14,7 @@ import { languageName } from '../languages';
 import { toast } from '../toast';
 import { devices, onDevice } from '../devices';
 import { percent, progressOf, readingOf, readingWhere } from '../reading';
-import { logTotals, setLogOpen, totalsLine } from '../readingLog';
+import { logTotals, totalsLine } from '../readingLog';
 import { addFromDevice, removeFormat, removeFromDevice, sendToDevice } from '../transfer';
 import { writeBookFiles } from '../writeback';
 import { ConvertMenu } from './ConvertMenu';
@@ -463,13 +463,15 @@ function Details(props: { book: BookDetails }) {
             <Show when={logTotals().get(b().id)}>
               {(t) => (
                 <p class="text-xs text-muted">
-                  <button
-                    class="cursor-pointer hover:text-link hover:underline"
-                    title="Open the reading log"
-                    onClick={() => setLogOpen(true)}
-                  >
-                    {totalsLine(t())}
-                  </button>
+                  <Show when={readingPageShown()} fallback={totalsLine(t())}>
+                    <button
+                      class="cursor-pointer hover:text-link hover:underline"
+                      title="Show the Reading page"
+                      onClick={() => setPage('reading')}
+                    >
+                      {totalsLine(t())}
+                    </button>
+                  </Show>
                 </p>
               )}
             </Show>

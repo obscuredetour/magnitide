@@ -2,6 +2,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { onCleanup, onMount, Show } from 'solid-js';
 import ArrowDownWideNarrow from 'lucide-solid/icons/arrow-down-wide-narrow';
 import ArrowUpNarrowWide from 'lucide-solid/icons/arrow-up-narrow-wide';
+import ChevronLeft from 'lucide-solid/icons/chevron-left';
+import ChevronRight from 'lucide-solid/icons/chevron-right';
 import LayoutGrid from 'lucide-solid/icons/layout-grid';
 import List from 'lucide-solid/icons/list';
 import PanelLeft from 'lucide-solid/icons/panel-left';
@@ -12,7 +14,18 @@ import X from 'lucide-solid/icons/x';
 import type { SortKey } from '../api';
 import type { SettingsSection } from './settings/Settings';
 import { query, queryError, search, setSort, sort, sortDir } from '../library';
-import { setSidebarOpen, setViewMode, sidebarOpen, toolbarLayout, viewMode } from '../view';
+import {
+  page,
+  readingPageShown,
+  setPage,
+  setSidebarOpen,
+  setViewMode,
+  sidebarOpen,
+  toolbarLayout,
+  viewMode,
+} from '../view';
+import { importStatisticsFile, logDays, logYear, logYears, setLogYear } from '../readingLog';
+import { smallButton } from '../buttons';
 import { CoverSizeSlider } from './CoverSizeSlider';
 import { DeviceMenu } from './DeviceMenu';
 import { LibraryMenu } from './LibraryMenu';
@@ -56,6 +69,69 @@ function ViewSwitcher() {
         <Icon of={List} />
       </button>
     </div>
+  );
+}
+
+const pageSegment =
+  'h-[26px] rounded-inset px-3 text-xs font-medium text-muted hover:text-fg aria-pressed:bg-popover aria-pressed:text-fg aria-pressed:shadow-card';
+
+/** The library's books, or the Reading page; gone when that page is turned off (Settings › Appearance). */
+function PageSwitcher() {
+  return (
+    <Show when={readingPageShown()}>
+      <div class="mr-1 flex flex-none rounded-control bg-element p-0.5" role="group" aria-label="Page">
+        <button class={pageSegment} aria-pressed={page() === 'library'} onClick={() => setPage('library')}>
+          Library
+        </button>
+        <button
+          class={pageSegment}
+          aria-pressed={page() === 'reading'}
+          title={`When you read and for how long (${keys('mod+3')})`}
+          onClick={() => setPage('reading')}
+        >
+          Reading
+        </button>
+      </div>
+    </Show>
+  );
+}
+
+const yearStep =
+  'grid size-7 place-items-center rounded-control text-muted hover:bg-hover hover:text-fg disabled:opacity-40';
+
+/** The Reading page's year, stepped through the years the log covers. */
+function YearSwitcher() {
+  const years = () => logYears(logDays());
+  const step = (by: number) => setLogYear(logYear() + by);
+  return (
+    <div class="flex items-center gap-1 justify-self-center" role="group" aria-label="Year">
+      <button
+        class={yearStep}
+        aria-label="Earlier year"
+        disabled={logYear() <= (years().at(-1) ?? logYear())}
+        onClick={() => step(-1)}
+      >
+        <Icon of={ChevronLeft} />
+      </button>
+      <span class="w-12 text-center text-sm font-semibold tabular-nums">{logYear()}</span>
+      <button
+        class={yearStep}
+        aria-label="Later year"
+        disabled={logYear() >= (years()[0] ?? logYear())}
+        onClick={() => step(1)}
+      >
+        <Icon of={ChevronRight} />
+      </button>
+    </div>
+  );
+}
+
+/** Take in a reader's own file by hand (the rest comes as devices connect). */
+function ImportReading() {
+  return (
+    <button class={`${smallButton} justify-self-end`} onClick={() => void importStatisticsFile()}>
+      Import…
+    </button>
   );
 }
 
@@ -249,6 +325,8 @@ type Props = {
 export function TopBar(props: Props) {
   let bar!: HTMLElement;
   useMacTitleBar(() => bar);
+  // The Reading page has its own controls where the books' are: its year, and importing.
+  const onReading = () => page() === 'reading';
   // Room for the traffic lights, then the usual 16px.
   const start = 'pl-[calc(var(--lights-w)+16px)]';
 
@@ -266,13 +344,20 @@ export function TopBar(props: Props) {
             data-tauri-drag-region
           >
             <div class="flex min-w-0 items-center gap-1 justify-self-start" data-tauri-drag-region>
-              <SidebarToggle />
+              <Show when={!onReading()}>
+                <SidebarToggle />
+              </Show>
+              <PageSwitcher />
               <LibraryMenu />
               <DeviceMenu narrow />
             </div>
-            <SearchField searchRef={props.searchRef} onLeaveSearch={props.onLeaveSearch} />
+            <Show when={!onReading()} fallback={<YearSwitcher />}>
+              <SearchField searchRef={props.searchRef} onLeaveSearch={props.onLeaveSearch} />
+            </Show>
             <div class="flex items-center gap-3 justify-self-end" data-tauri-drag-region>
-              <ViewControls slider="max-[1080px]:hidden" />
+              <Show when={!onReading()} fallback={<ImportReading />}>
+                <ViewControls slider="max-[1080px]:hidden" />
+              </Show>
               <AppControls onOpenSettings={props.onOpenSettings} />
             </div>
           </div>
@@ -280,6 +365,7 @@ export function TopBar(props: Props) {
       >
         <div class={`flex h-(--toolbar-row) items-center gap-4 pr-2 ${start}`} data-tauri-drag-region>
           <div class="flex min-w-0 flex-1 items-center gap-1" data-tauri-drag-region>
+            <PageSwitcher />
             <LibraryMenu />
             <DeviceMenu />
           </div>
@@ -289,11 +375,22 @@ export function TopBar(props: Props) {
           class="grid h-(--toolbar-row-2) grid-cols-[minmax(0,1fr)_minmax(160px,2fr)_minmax(max-content,1fr)] items-center gap-4 px-2 pb-1.5"
           data-tauri-drag-region
         >
-          <div class="flex items-center justify-self-start" data-tauri-drag-region>
-            <SidebarToggle />
-          </div>
-          <SearchField searchRef={props.searchRef} onLeaveSearch={props.onLeaveSearch} />
-          <ViewControls slider="max-[880px]:hidden" />
+          <Show
+            when={!onReading()}
+            fallback={
+              <>
+                <div data-tauri-drag-region />
+                <YearSwitcher />
+                <ImportReading />
+              </>
+            }
+          >
+            <div class="flex items-center justify-self-start" data-tauri-drag-region>
+              <SidebarToggle />
+            </div>
+            <SearchField searchRef={props.searchRef} onLeaveSearch={props.onLeaveSearch} />
+            <ViewControls slider="max-[880px]:hidden" />
+          </Show>
         </div>
       </Show>
     </header>

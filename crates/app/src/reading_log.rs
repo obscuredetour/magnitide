@@ -35,6 +35,10 @@ pub struct LoggedBook {
     /// As the reader had them.
     title: String,
     authors: Vec<String>,
+    /// How far through it the reader last was (0–100), where it said.
+    percent: Option<u8>,
+    /// How long the reader itself reckons the rest will take (seconds).
+    left_secs: Option<u32>,
 }
 
 /// The whole log, for the views to total as they like.
@@ -112,7 +116,14 @@ pub async fn reading_log(app: AppHandle, state: State<'_, AppState>) -> CmdResul
         let books = documents
             .into_iter()
             .zip(matched)
-            .map(|(d, book_id)| LoggedBook { id: d.id, book_id, title: d.document.title, authors: d.document.authors })
+            .map(|(d, book_id)| LoggedBook {
+                id: d.id,
+                book_id,
+                title: d.document.title,
+                authors: d.document.authors,
+                percent: d.document.percent,
+                left_secs: d.document.left_secs,
+            })
             .collect();
         Ok(ReadingLogData { books, sessions: log.sessions()? })
     })

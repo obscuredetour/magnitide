@@ -22,8 +22,8 @@ const EMPTY: ReadingLogData = { books: [], sessions: [] };
 const [log, setLog] = createSignal<ReadingLogData>(EMPTY);
 export { log as readingLog };
 
-/** The reading log window. */
-export const [logOpen, setLogOpen] = createSignal(false);
+/** The year the Reading page shows. */
+export const [logYear, setLogYear] = createSignal(new Date().getFullYear());
 
 let seq = 0;
 
@@ -69,15 +69,36 @@ export type BookTotals = { secs: number; days: number; sessions: number; lastAt:
 export type DayEntry = { book: LoggedBook; secs: number; pages: number; sessions: number };
 export type Day = { day: string; secs: number; entries: DayEntry[] };
 
+/** A book the log has, by its own name there (in the open library or not), and all its reading. */
+export type LoggedReading = {
+  book: LoggedBook;
+  secs: number;
+  /** When it was last read (seconds since the epoch), and on what. */
+  lastAt: number;
+  device: string | null;
+  /** 0–1 where its last session ended, from a reader that says. */
+  endProgress: number | null;
+};
+
 const derived = createRoot(() =>
   createMemo(() => {
     const { books, sessions } = log();
     const byId = new Map(books.map((b) => [b.id, b]));
     const totals = new Map<number, BookTotals & { on: Set<string> }>();
     const days = new Map<string, Map<number, DayEntry>>();
+    const readings = new Map<number, LoggedReading>();
     for (const s of sessions) {
       const book = byId.get(s.document);
       if (!book) continue;
+      // Sessions come oldest first, so the last one seen is the latest.
+      const r = readings.get(book.id) ?? { book, secs: 0, lastAt: 0, device: null, endProgress: null };
+      r.secs += s.activeSecs;
+      if (s.ended >= r.lastAt) {
+        r.lastAt = s.ended;
+        r.device = s.device;
+        r.endProgress = s.endProgress ?? r.endProgress;
+      }
+      readings.set(book.id, r);
       // A sitting counts for the day it started on, past midnight too.
       const day = dayOf(s.started);
       if (book.bookId != null) {
@@ -103,7 +124,7 @@ const derived = createRoot(() =>
         return { day, secs: sorted.reduce((n, e) => n + e.secs, 0), entries: sorted };
       })
       .sort((a, b) => (a.day < b.day ? 1 : -1));
-    return { totals: totals as Map<number, BookTotals>, days: list };
+    return { totals: totals as Map<number, BookTotals>, days: list, readings: [...readings.values()] };
   }),
 );
 
@@ -111,6 +132,96 @@ const derived = createRoot(() =>
 export const logTotals = () => derived().totals;
 /** Every day with reading, newest first. */
 export const logDays = () => derived().days;
+/** Every book the log has, with all its reading. */
+export const logReadings = () => derived().readings;
+
+/** The day `n` days after `day` (before it, if negative). */
+export function addDays(day: string, n: number): string {
+  const d = new Date(`${day}T12:00:00`);
+  d.setDate(d.getDate() + n);
+  return dayOf(d.getTime() / 1000);
+}
+
+export const today = () => dayOf(Date.now() / 1000);
+
+/**
+ * Days read in a row: up to today (or yesterday, while today has nothing
+ * yet), and the longest there has been. A day counts once its reader has
+ * been connected, so a run can look broken until then.
+ */
+export function streaks(days: Day[], now = today()): { current: number; best: number } {
+  const read = new Set(days.map((d) => d.day));
+  let current = 0;
+  for (let day = read.has(now) ? now : addDays(now, -1); read.has(day); day = addDays(day, -1)) current++;
+  let best = 0;
+  for (const day of read) {
+    // Only from the first day of a run.
+    if (read.has(addDays(day, -1))) continue;
+    let run = 1;
+    while (read.has(addDays(day, run))) run++;
+    best = Math.max(best, run);
+  }
+  return { current, best };
+}
+
+/** A year's reading: its time, the days with any, and the books opened. */
+export function yearTotals(days: Day[], year: number): { secs: number; days: number; books: number } {
+  const inYear = days.filter((d) => d.day.startsWith(`${year}-`));
+  const books = new Set(inYear.flatMap((d) => d.entries.map((e) => e.book.id)));
+  return { secs: inYear.reduce((n, d) => n + d.secs, 0), days: inYear.length, books: books.size };
+}
+
+/** The years the log covers, through this one, newest first. */
+export function logYears(days: Day[]): number[] {
+  const now = new Date().getFullYear();
+  const first = Math.min(now, Number(days.at(-1)?.day.slice(0, 4) ?? now));
+  return Array.from({ length: now - first + 1 }, (_, i) => now - i);
+}
+
+/** The last seven days, oldest first, with what was read on each. */
+export function lastWeek(days: Day[], now = today()): { day: string; secs: number }[] {
+  const read = new Map(days.map((d) => [d.day, d.secs]));
+  return Array.from({ length: 7 }, (_, i) => addDays(now, i - 6)).map((day) => ({ day, secs: read.get(day) ?? 0 }));
+}
+
+/** How long ago a book still counts as being read (days). */
+const CURRENT = 30;
+
+/**
+ * The books being read: read in the last month and not finished, the latest
+ * first. `progress` is 0–1 where anything says: the reader's own percent,
+ * else where its last session ended, else `synced` (a position synced
+ * through the library server, by library book id).
+ */
+export function currentlyReading(
+  readings: LoggedReading[],
+  synced: (bookId: number) => number | null,
+  limit = 3,
+): (LoggedReading & { progress: number | null; left: number | null })[] {
+  const since = Date.now() / 1000 - CURRENT * 86_400;
+  return readings
+    .filter((r) => r.lastAt >= since)
+    .map((r) => {
+      const progress =
+        (r.book.percent != null ? r.book.percent / 100 : null) ??
+        r.endProgress ??
+        (r.book.bookId != null ? synced(r.book.bookId) : null);
+      // The reader's own figure where it has one (Kobo's "hours to go"): it knows its pace.
+      return { ...r, progress, left: r.book.leftSecs ?? timeLeft(r.secs, progress) };
+    })
+    .filter((r) => r.progress == null || r.progress < 1)
+    .sort((a, b) => b.lastAt - a.lastAt)
+    .slice(0, limit);
+}
+
+/**
+ * About how long the rest of a book will take (seconds), at the pace of
+ * what's been read; null before there's enough of it to go by.
+ */
+export function timeLeft(secs: number, progress: number | null): number | null {
+  if (progress == null || progress < 0.03 || progress >= 1 || secs < 300) return null;
+  return (secs / progress) * (1 - progress);
+}
 
 /** "6h 20m read over 9 days", for a book's details. */
 export function totalsLine(t: BookTotals): string {

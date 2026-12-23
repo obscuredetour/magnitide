@@ -83,14 +83,31 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
         attribution: String,
         opened: Vec<i64>,
         closed: Vec<i64>,
+        percent: Option<u8>,
+        left_secs: Option<u32>,
     }
     let mut books: BTreeMap<String, Book> = BTreeMap::new();
+    // How far through the book it is: a finished one (status 2) is all the
+    // way, and nothing at all is a book not begun.
+    let content = columns(conn, "content")?;
+    let percent = if content.contains("___PercentRead") && content.contains("ReadStatus") {
+        "CASE WHEN c.ReadStatus = 2 THEN 100 WHEN c.___PercentRead > 0 THEN c.___PercentRead END"
+    } else {
+        "NULL"
+    };
+    // Kobo's own figure for the rest of a book being read (the "9 hours to
+    // go" it shows), in seconds, from how fast its pages have been turned.
+    let left = if content.contains("RestOfBookEstimate") && content.contains("ReadStatus") {
+        "CASE WHEN c.ReadStatus = 1 AND c.RestOfBookEstimate > 0 THEN c.RestOfBookEstimate END"
+    } else {
+        "NULL"
+    };
     // The data is bytes, though Kobo files it as text.
-    let mut stmt = conn.prepare(
-        "SELECT e.ContentID, e.EventType, CAST(e.ExtraData AS BLOB), c.Title, c.Attribution
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.ContentID, e.EventType, CAST(e.ExtraData AS BLOB), c.Title, c.Attribution, {percent}, {left}
          FROM Event e JOIN content c ON c.ContentID = e.ContentID AND c.ContentType = ?3
          WHERE e.EventType IN (?1, ?2)",
-    )?;
+    ))?;
     let rows = stmt.query_map([OPENED, CLOSED, BOOK], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -98,15 +115,19 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
             r.get::<_, Option<Vec<u8>>>(2)?,
             r.get::<_, Option<String>>(3)?,
             r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<f64>>(5).unwrap_or(None),
+            r.get::<_, Option<u32>>(6).unwrap_or(None),
         ))
     })?;
     for row in rows {
-        let (content, kind, data, title, attribution) = row?;
+        let (content, kind, data, title, attribution, percent, left) = row?;
         let Some(mut times) = data.as_deref().and_then(times) else { continue };
         times.sort_unstable();
         let book = books.entry(content).or_default();
         book.title = title.unwrap_or_default().trim().to_owned();
         book.attribution = attribution.unwrap_or_default();
+        book.percent = percent.filter(|p| (0.0..=100.0).contains(p)).map(|p| p.round() as u8);
+        book.left_secs = left;
         *(if kind == OPENED { &mut book.opened } else { &mut book.closed }) = times;
     }
 
@@ -120,6 +141,8 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
             fingerprint: device.and_then(|root| on_device(root, &content)).and_then(|f| partial_md5(&f).ok()),
             title: book.title,
             authors: authors(&book.attribution),
+            percent: book.percent,
+            left_secs: book.left_secs,
         };
         out.push((document, sessions));
     }
@@ -230,6 +253,7 @@ mod tests {
     /// The columns of Kobo's that are read (its own tables have many more).
     const SCHEMA: &str = "
         CREATE TABLE content (ContentID TEXT NOT NULL, ContentType TEXT NOT NULL, Title TEXT, Attribution TEXT,
+            ReadStatus INTEGER DEFAULT 0, ___PercentRead INTEGER DEFAULT 0, RestOfBookEstimate INTEGER DEFAULT 0,
             PRIMARY KEY (ContentID));
         CREATE TABLE Event (EventType INTEGER NOT NULL, FirstOccurrence TEXT, LastOccurrence TEXT,
             EventCount INTEGER DEFAULT 0, ContentID TEXT, ExtraData BLOB, Checksum TEXT,
@@ -259,9 +283,10 @@ mod tests {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch(SCHEMA).unwrap();
         for (id, title, attribution, opened, closed) in books {
-            conn.execute("INSERT INTO content VALUES (?1, 6, ?2, ?3)", (id, title, attribution)).unwrap();
+            conn.execute("INSERT INTO content VALUES (?1, 6, ?2, ?3, 0, 0, 0)", (id, title, attribution)).unwrap();
             // A chapter of it, which is no book.
-            conn.execute("INSERT INTO content VALUES (?1, 9, 'Chapter 1', '')", [format!("{id}#chapter")]).unwrap();
+            conn.execute("INSERT INTO content VALUES (?1, 9, 'Chapter 1', '', 0, 0, 0)", [format!("{id}#chapter")])
+                .unwrap();
             for (kind, times) in [(OPENED, opened), (CLOSED, closed)] {
                 conn.execute(
                     "INSERT INTO Event (EventType, ContentID, ExtraData) VALUES (?1, ?2, ?3)",
@@ -296,6 +321,16 @@ mod tests {
         );
         assert_eq!(database_on(&device), Some(db.clone()));
         assert!(is_database(&db));
+        // Dune is 42% through; Good Omens is finished, whatever its percent says.
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "UPDATE content SET ___PercentRead = 42, ReadStatus = 1, RestOfBookEstimate = 32515
+                 WHERE Title = 'Dune';
+                 UPDATE content SET ___PercentRead = 97, ReadStatus = 2, RestOfBookEstimate = 600
+                 WHERE Title = 'Good Omens';",
+            )
+            .unwrap();
 
         let before = std::fs::read(&db).unwrap();
         let books = read(&db, Some(&device)).unwrap();
@@ -311,6 +346,9 @@ mod tests {
         let (omens, sessions) = books.iter().find(|(d, _)| d.title == "Good Omens").unwrap();
         assert_eq!((omens.fingerprint.as_deref(), sessions.len()), (None, 1));
         assert_eq!(omens.authors, ["Terry Pratchett", "Neil Gaiman"]);
+        assert_eq!((dune.percent, omens.percent), (Some(42), Some(100)));
+        // Kobo's own "to go", for the one still being read.
+        assert_eq!((dune.left_secs, omens.left_secs), (Some(32_515), None));
         assert_eq!(authors("Clark, Tracy"), ["Clark, Tracy"]);
     }
 
@@ -320,7 +358,13 @@ mod tests {
         let db = tmp.path().join("KoboReader.sqlite");
         database(&db, &[("store-book", "Dune", "Frank Herbert", &[1_000, 5_000, 9_000], &[1_600, 5_400, 9_900])]);
         let kobo = read(&db, None).unwrap();
-        let dune = Document { fingerprint: None, title: "Dune".into(), authors: vec!["Frank Herbert".into()] };
+        let dune = Document {
+            fingerprint: None,
+            title: "Dune".into(),
+            authors: vec!["Frank Herbert".into()],
+            percent: None,
+            left_secs: None,
+        };
         let kobalt = |id: &str, started, ended| NewSession {
             id: Some(id.into()),
             started,

@@ -85,10 +85,18 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
         sessions: Vec<NewSession>,
     }
     let mut books: BTreeMap<String, Book> = BTreeMap::new();
-    let mut stmt = conn.prepare(
-        "SELECT id, book, source_key, title, author, started, observed, active_ms
-         FROM reading_sessions ORDER BY started",
-    )?;
+    // How far through each book it is, where this Kobalt keeps that.
+    let state = columns(conn, "book_state")?;
+    let percent = if have.contains("identity") && state.contains("identity") && state.contains("payload") {
+        "(SELECT json_extract(b.payload, '$.percent') FROM book_state b
+          WHERE b.identity = s.identity AND json_valid(b.payload))"
+    } else {
+        "NULL"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, book, source_key, title, author, started, observed, active_ms, {percent}
+         FROM reading_sessions s ORDER BY started",
+    ))?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -99,15 +107,18 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
             r.get::<_, i64>(5)?,
             r.get::<_, i64>(6)?,
             r.get::<_, i64>(7)?,
+            r.get::<_, Option<f64>>(8).unwrap_or(None),
         ))
     })?;
     for row in rows {
-        let (id, book, source_key, title, author, started_ms, observed_ms, active_ms) = row?;
+        let (id, book, source_key, title, author, started_ms, observed_ms, active_ms, percent) = row?;
         let entry = books.entry(book).or_insert_with(|| Book {
             document: Document {
                 fingerprint: device.and_then(|root| on_device(root, &source_key)).and_then(|f| partial_md5(&f).ok()),
                 title: String::new(),
                 authors: Vec::new(),
+                percent: percent.filter(|p| (0.0..=100.0).contains(p)).map(|p| p.round() as u8),
+                left_secs: None,
             },
             sessions: Vec::new(),
         });

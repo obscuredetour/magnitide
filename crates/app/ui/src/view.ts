@@ -182,6 +182,42 @@ export function setDetailsWidth(n: number, save = true): void {
   if (save) storage.set('detailsWidth', String(w));
 }
 
+/** What the window shows: the library's books, or the Reading page (the reading log, see readingLog.ts). */
+export type Page = 'library' | 'reading';
+/** What it opens to: one of them, or whichever was showing last. */
+export type StartPage = Page | 'last';
+
+/** The Reading page, and the switch to it in the toolbar; there unless turned off. */
+const [readingPageShown, setReadingPageShownSignal] = createSignal(storage.get('readingPage') !== 'off');
+export { readingPageShown };
+
+const storedStart = storage.get('startPage');
+const [startPage, setStartPageSignal] = createSignal<StartPage>(
+  storedStart === 'reading' || storedStart === 'last' ? storedStart : 'library',
+);
+export { startPage };
+
+export function setStartPage(start: StartPage): void {
+  setStartPageSignal(start);
+  storage.set('startPage', start);
+}
+
+const opensToReading = () =>
+  readingPageShown() && (startPage() === 'reading' || (startPage() === 'last' && storage.get('page') === 'reading'));
+const [page, setPageSignal] = createSignal<Page>(opensToReading() ? 'reading' : 'library');
+export { page };
+
+export function setPage(to: Page): void {
+  setPageSignal(readingPageShown() ? to : 'library');
+  storage.set('page', page());
+}
+
+export function setReadingPageShown(on: boolean): void {
+  setReadingPageShownSignal(on);
+  storage.set('readingPage', on ? 'on' : 'off');
+  if (!on) setPage('library');
+}
+
 /** The shelves sidebar; shown unless turned off. */
 const [sidebarOpen, setSidebarOpenSignal] = createSignal(storage.get('sidebar') !== 'off');
 export { sidebarOpen };
