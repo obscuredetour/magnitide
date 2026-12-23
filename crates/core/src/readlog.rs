@@ -1,0 +1,448 @@
+//! The reading log: when books were read and for how long, gathered from
+//! the reading software on e-readers. It's the app's, not any library's (as
+//! synced positions are), in a small database of its own, so it outlives a
+//! library switch and holds reading of books no library has.
+//!
+//! The unit is a session: one sitting with one book. Each kind of reader
+//! records reading its own way, so each has an importer that turns what it
+//! keeps into sessions ([`koreader`] reads KOReader's page-by-page
+//! statistics). A book is known by the reader's fingerprint of the file it
+//! opened ([`crate::fingerprint`]) where the reader gives one, with its
+//! title and authors kept beside it for books no fingerprint finds.
+//!
+//! Importing the same file again changes nothing, and reading a device has
+//! since forgotten stays: an import replaces only the stored sessions that
+//! overlap the ones it brings (a sitting that went on after the last import
+//! is the same sitting, longer).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use magnitide_catalog::matching::{author_similarity, normalize_title};
+use magnitide_catalog::{BookId, Catalog};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+
+use crate::error::Result;
+
+pub mod koreader;
+
+/// The store's schema version (`PRAGMA user_version`).
+const SCHEMA: i64 = 1;
+
+/// What recorded a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    KoReader,
+}
+
+impl Source {
+    fn as_str(self) -> &'static str {
+        match self {
+            Source::KoReader => "koreader",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "koreader" => Some(Source::KoReader),
+            _ => None,
+        }
+    }
+}
+
+/// A book as a reader names it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Document {
+    /// The reader's fingerprint of the file, if it keeps one.
+    pub fingerprint: Option<String>,
+    pub title: String,
+    pub authors: Vec<String>,
+}
+
+/// One sitting with a book, as an importer made it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewSession {
+    /// Seconds since the epoch (UTC).
+    pub started: i64,
+    pub ended: i64,
+    /// Time spent on pages, which leaves out the pauses between them.
+    pub active_secs: i64,
+    /// Different pages read.
+    pub pages: u32,
+    /// 0–1 through the book, where the reader knew its length.
+    pub start_progress: Option<f64>,
+    pub end_progress: Option<f64>,
+}
+
+/// A stored book.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredDocument {
+    pub id: i64,
+    pub document: Document,
+}
+
+/// A stored session.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    /// The stored book it belongs to.
+    pub document: i64,
+    pub source: Source,
+    /// The e-reader's name, if known.
+    pub device: Option<String>,
+    /// Seconds since the epoch (UTC).
+    pub started: i64,
+    pub ended: i64,
+    pub active_secs: i64,
+    pub pages: u32,
+    pub start_progress: Option<f64>,
+    pub end_progress: Option<f64>,
+}
+
+/// What an import brought.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct LogImport {
+    /// Books with reading in what was imported.
+    pub books: usize,
+    /// Sessions in what was imported.
+    pub sessions: usize,
+    /// How many of those the log didn't have yet.
+    pub added: usize,
+}
+
+pub struct ReadingLog {
+    conn: Connection,
+}
+
+impl ReadingLog {
+    /// Open the log at `path`, creating it if it isn't there.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        Self::prepare(Connection::open(path)?)
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        Self::prepare(Connection::open_in_memory()?)
+    }
+
+    fn prepare(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA {
+            return Err(crate::Error::Import(format!(
+                "the reading log was written by a newer Magnitide (version {version}); update Magnitide to read it"
+            )));
+        }
+        if version == 0 {
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE documents (
+                     id          INTEGER PRIMARY KEY,
+                     -- The reader's fingerprint of the file; '' when it gave none.
+                     fingerprint TEXT NOT NULL,
+                     title       TEXT NOT NULL,
+                     -- One per line.
+                     authors     TEXT NOT NULL
+                 ) STRICT;
+                 CREATE INDEX documents_fingerprint ON documents (fingerprint);
+                 CREATE TABLE sessions (
+                     id             INTEGER PRIMARY KEY,
+                     document_id    INTEGER NOT NULL REFERENCES documents (id) ON DELETE CASCADE,
+                     source         TEXT NOT NULL,
+                     device         TEXT,
+                     -- Seconds since the epoch.
+                     started        INTEGER NOT NULL,
+                     ended          INTEGER NOT NULL,
+                     active_secs    INTEGER NOT NULL,
+                     pages          INTEGER NOT NULL,
+                     start_progress REAL,
+                     end_progress   REAL
+                 ) STRICT;
+                 CREATE INDEX sessions_started ON sessions (started);
+                 CREATE INDEX sessions_document ON sessions (document_id, started);
+                 PRAGMA user_version = 1;
+                 COMMIT;",
+            )?;
+        }
+        Ok(Self { conn })
+    }
+
+    /// Add what a reader recorded. Sessions already stored for the same book
+    /// from the same kind of reader that overlap an incoming one give way to
+    /// it; the rest stay.
+    pub fn import(
+        &mut self,
+        source: Source,
+        device: Option<&str>,
+        books: &[(Document, Vec<NewSession>)],
+    ) -> Result<LogImport> {
+        let mut report = LogImport::default();
+        let tx = self.conn.transaction()?;
+        for (document, sessions) in books {
+            if sessions.is_empty() {
+                continue;
+            }
+            report.books += 1;
+            report.sessions += sessions.len();
+            let id = document_id(&tx, document)?;
+            for s in sessions {
+                // The same sitting as last time (or that one grown) isn't new.
+                let known: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sessions
+                     WHERE document_id = ?1 AND source = ?2 AND started <= ?4 AND ended >= ?3)",
+                    params![id, source.as_str(), s.started, s.ended],
+                    |r| r.get(0),
+                )?;
+                report.added += usize::from(!known);
+                tx.execute(
+                    "DELETE FROM sessions WHERE document_id = ?1 AND source = ?2 AND started <= ?4 AND ended >= ?3",
+                    params![id, source.as_str(), s.started, s.ended],
+                )?;
+                tx.execute(
+                    "INSERT INTO sessions
+                       (document_id, source, device, started, ended, active_secs, pages, start_progress, end_progress)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        id,
+                        source.as_str(),
+                        device,
+                        s.started,
+                        s.ended,
+                        s.active_secs,
+                        s.pages,
+                        s.start_progress,
+                        s.end_progress
+                    ],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(report)
+    }
+
+    /// Every book the log has reading for.
+    pub fn documents(&self) -> Result<Vec<StoredDocument>> {
+        let mut stmt = self.conn.prepare("SELECT id, fingerprint, title, authors FROM documents ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            let fingerprint: String = r.get(1)?;
+            let authors: String = r.get(3)?;
+            Ok(StoredDocument {
+                id: r.get(0)?,
+                document: Document {
+                    fingerprint: Some(fingerprint).filter(|f| !f.is_empty()),
+                    title: r.get(2)?,
+                    authors: authors.lines().map(str::to_owned).collect(),
+                },
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every session, oldest first.
+    pub fn sessions(&self) -> Result<Vec<Session>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT document_id, source, device, started, ended, active_secs, pages, start_progress, end_progress
+             FROM sessions ORDER BY started, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let source: String = r.get(1)?;
+            Ok((
+                source,
+                Session {
+                    document: r.get(0)?,
+                    source: Source::KoReader,
+                    device: r.get(2)?,
+                    started: r.get(3)?,
+                    ended: r.get(4)?,
+                    active_secs: r.get(5)?,
+                    pages: r.get(6)?,
+                    start_progress: r.get(7)?,
+                    end_progress: r.get(8)?,
+                },
+            ))
+        })?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            let (source, session) = row?;
+            // A source a newer Magnitide wrote is left out, not guessed at.
+            if let Some(source) = Source::parse(&source) {
+                sessions.push(Session { source, ..session });
+            }
+        }
+        Ok(sessions)
+    }
+}
+
+/// The stored book `document` is, adding it if it's new. A fingerprint
+/// names it where there is one (and brings its title up to date); without,
+/// its title and authors do.
+fn document_id(tx: &rusqlite::Transaction<'_>, document: &Document) -> Result<i64> {
+    let authors = document.authors.join("\n");
+    let fingerprint = document.fingerprint.as_deref().unwrap_or("");
+    let found: Option<i64> = if fingerprint.is_empty() {
+        tx.query_row(
+            "SELECT id FROM documents WHERE fingerprint = '' AND title = ?1 AND authors = ?2",
+            params![document.title, authors],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        tx.query_row("SELECT id FROM documents WHERE fingerprint = ?1", [fingerprint], |r| r.get(0)).optional()?
+    };
+    if let Some(id) = found {
+        tx.execute(
+            "UPDATE documents SET title = ?1, authors = ?2 WHERE id = ?3",
+            params![document.title, authors, id],
+        )?;
+        return Ok(id);
+    }
+    tx.execute(
+        "INSERT INTO documents (fingerprint, title, authors) VALUES (?1, ?2, ?3)",
+        params![fingerprint, document.title, authors],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+/// The library book each document is, if any (same order as `documents`).
+/// By fingerprint first (`fingerprints`: the library's own, see
+/// [`crate::Library::fingerprints`]); else by title, when one book has it
+/// and its authors agree.
+pub fn match_books(
+    documents: &[StoredDocument],
+    fingerprints: &HashMap<String, BookId>,
+    catalog: &Catalog,
+) -> Vec<Option<BookId>> {
+    let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, b) in catalog.books.iter().enumerate() {
+        by_title.entry(normalize_title(&b.title)).or_default().push(i);
+    }
+    documents
+        .iter()
+        .map(|d| {
+            let d = &d.document;
+            if let Some(book) = d.fingerprint.as_ref().and_then(|f| fingerprints.get(f)) {
+                return Some(*book);
+            }
+            let title = normalize_title(&d.title);
+            if title.is_empty() {
+                return None;
+            }
+            let candidates = by_title.get(&title)?;
+            let found = if d.authors.is_empty() {
+                (candidates.len() == 1).then(|| candidates[0])
+            } else {
+                candidates.iter().copied().find(|&i| author_similarity(&d.authors, &catalog.books[i].authors) >= 1.0)
+            };
+            found.map(|i| catalog.books[i].id)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(fingerprint: Option<&str>, title: &str, author: &str) -> Document {
+        Document { fingerprint: fingerprint.map(str::to_owned), title: title.into(), authors: vec![author.into()] }
+    }
+
+    fn sitting(started: i64, ended: i64) -> NewSession {
+        NewSession {
+            started,
+            ended,
+            active_secs: ended - started,
+            pages: 3,
+            start_progress: Some(0.1),
+            end_progress: Some(0.2),
+        }
+    }
+
+    #[test]
+    fn importing_again_changes_nothing_and_a_longer_sitting_replaces_itself() {
+        let mut log = ReadingLog::in_memory().unwrap();
+        let dune = doc(Some("abc"), "Dune", "Frank Herbert");
+        let first = vec![(dune.clone(), vec![sitting(1_000, 1_600), sitting(9_000, 9_300)])];
+        let report = log.import(Source::KoReader, Some("Kobo"), &first).unwrap();
+        assert_eq!(report, LogImport { books: 1, sessions: 2, added: 2 });
+        assert_eq!(log.import(Source::KoReader, Some("Kobo"), &first).unwrap().added, 0);
+        assert_eq!(log.sessions().unwrap().len(), 2);
+
+        // The last sitting went on, and there's a new one.
+        let later = vec![(dune.clone(), vec![sitting(9_000, 9_900), sitting(20_000, 20_500)])];
+        let report = log.import(Source::KoReader, Some("Kobo"), &later).unwrap();
+        assert_eq!(report, LogImport { books: 1, sessions: 2, added: 1 });
+        // What the device no longer has (the first sitting) stays.
+        let spans: Vec<(i64, i64)> = log.sessions().unwrap().iter().map(|s| (s.started, s.ended)).collect();
+        assert_eq!(spans, [(1_000, 1_600), (9_000, 9_900), (20_000, 20_500)]);
+        assert_eq!(log.documents().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn books_are_known_by_fingerprint_or_else_by_title_and_authors() {
+        let mut log = ReadingLog::in_memory().unwrap();
+        let books = vec![
+            (doc(Some("abc"), "Dune", "Frank Herbert"), vec![sitting(0, 10)]),
+            // The same file, retitled on the reader.
+            (doc(Some("abc"), "Dune (Dune #1)", "Frank Herbert"), vec![sitting(100, 110)]),
+            (doc(None, "Hyperion", "Dan Simmons"), vec![sitting(200, 210)]),
+            (doc(None, "Hyperion", "Dan Simmons"), vec![sitting(300, 310)]),
+            // Nothing read: not kept.
+            (doc(Some("zzz"), "Unread", "Nobody"), vec![]),
+        ];
+        log.import(Source::KoReader, None, &books).unwrap();
+        let documents = log.documents().unwrap();
+        let titles: Vec<&str> = documents.iter().map(|d| d.document.title.as_str()).collect();
+        assert_eq!(titles, ["Dune (Dune #1)", "Hyperion"]);
+        assert_eq!(documents[1].document.fingerprint, None);
+        let per_document: Vec<i64> = log.sessions().unwrap().iter().map(|s| s.document).collect();
+        assert_eq!(per_document, [documents[0].id, documents[0].id, documents[1].id, documents[1].id]);
+    }
+
+    #[test]
+    fn a_newer_log_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("log.sqlite");
+        drop(ReadingLog::open(&path).unwrap());
+        Connection::open(&path).unwrap().pragma_update(None, "user_version", 99).unwrap();
+        assert!(ReadingLog::open(&path).is_err());
+    }
+
+    #[test]
+    fn documents_find_their_library_books() {
+        use crate::Library;
+        use crate::import::files::add_files;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("Dune - Frank Herbert.pdf"), "%PDF dune").unwrap();
+        std::fs::write(src.join("Hyperion - Dan Simmons.pdf"), "%PDF hyperion").unwrap();
+        let mut lib = Library::create(tmp.path().join("lib"), "Test").unwrap();
+        add_files(&mut lib, &[src], |_| {}).unwrap();
+        let catalog = lib.load_catalog().unwrap();
+        let id = |title: &str| catalog.books.iter().find(|b| b.title == title).unwrap().id;
+        let fingerprints = HashMap::from([("sent-copy".to_owned(), id("Hyperion"))]);
+
+        let stored = |n: i64, d: Document| StoredDocument { id: n, document: d };
+        let documents = [
+            // The fingerprint wins over a title that says otherwise.
+            stored(1, doc(Some("sent-copy"), "Dune", "Frank Herbert")),
+            stored(2, doc(Some("unknown"), "Dune", "Herbert, Frank")),
+            stored(3, doc(None, "Dune", "Somebody Else")),
+            stored(4, Document { fingerprint: None, title: "Hyperion".into(), authors: vec![] }),
+            stored(5, doc(None, "Not Here", "Nobody")),
+        ];
+        assert_eq!(
+            match_books(&documents, &fingerprints, &catalog),
+            [Some(id("Hyperion")), Some(id("Dune")), None, Some(id("Hyperion")), None]
+        );
+    }
+}

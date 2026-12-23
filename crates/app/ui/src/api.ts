@@ -84,6 +84,10 @@ import type { ComicRecord } from './bindings/ComicRecord';
 import type { OpenedComic } from './bindings/OpenedComic';
 import type { ReadingState } from './bindings/ReadingState';
 import type { BookReading } from './bindings/BookReading';
+import type { LoggedBook } from './bindings/LoggedBook';
+import type { LogImport } from './bindings/LogImport';
+import type { ReadingLogData } from './bindings/ReadingLogData';
+import type { Session as ReadingSession } from './bindings/Session';
 import type { BookRow } from './bindings/BookRow';
 import type { AuthorSort } from './bindings/AuthorSort';
 import type { BookEdit } from './bindings/BookEdit';
@@ -126,6 +130,10 @@ export type {
   OpenedComic,
   ReadingState,
   BookReading,
+  LoggedBook,
+  LogImport,
+  ReadingLogData,
+  ReadingSession,
   ApplyReport,
   InstalledPlugin,
   NativePlugin,
@@ -303,6 +311,19 @@ export const api = {
     invoke<ReadingState | null>('save_reading_progress', { id, page, pages }),
   /** The reading state of every book that has one (the app's reader, synced e-reader positions). */
   readingStates: () => invoke<BookReading[]>('reading_states'),
+  /** The reading log (sessions e-readers recorded), its books matched to the open library's. */
+  readingLog: () => invoke<ReadingLogData>('reading_log'),
+  /** Read a KOReader statistics file into the reading log. */
+  importReadingStatistics: (path: string) => invoke<LogImport>('import_reading_statistics', { path }),
+  /** KOReader's statistics file (settings/statistics.sqlite3); null when cancelled. */
+  async chooseStatisticsFile(): Promise<string | null> {
+    const picked = await open({
+      title: 'Choose KOReader’s statistics file',
+      multiple: false,
+      filters: [{ name: 'KOReader statistics', extensions: ['sqlite3', 'sqlite', 'db'] }],
+    });
+    return typeof picked === 'string' ? picked : null;
+  },
 
   /** What adding these files and folders would find, before anything is copied. */
   scanDrop: (paths: string[]) => invoke<DropScan>('scan_drop', { paths }),
@@ -779,6 +800,11 @@ export function onDevicesChanged(handler: () => void): Promise<UnlistenFn> {
 /** A reader synced positions that moved these books on. Matches `READING_CHANGED_EVENT` in reading.rs. */
 export function onReadingChanged(handler: (moved: BookReading[]) => void): Promise<UnlistenFn> {
   return listen<BookReading[]>('reading-changed', (e) => handler(e.payload));
+}
+
+/** The reading log gained sessions. Matches `READING_LOG_CHANGED_EVENT` in reading_log.rs. */
+export function onReadingLogChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen('reading-log-changed', handler);
 }
 
 /** Saving several books. Event name matches `BULK_PROGRESS_EVENT` in commands.rs. */

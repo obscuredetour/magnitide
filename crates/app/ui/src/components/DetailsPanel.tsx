@@ -14,6 +14,7 @@ import { languageName } from '../languages';
 import { toast } from '../toast';
 import { devices, onDevice } from '../devices';
 import { percent, progressOf, readingOf, readingWhere } from '../reading';
+import { logTotals, setLogOpen, totalsLine } from '../readingLog';
 import { addFromDevice, removeFormat, removeFromDevice, sendToDevice } from '../transfer';
 import { writeBookFiles } from '../writeback';
 import { ConvertMenu } from './ConvertMenu';
@@ -455,6 +456,20 @@ function Details(props: { book: BookDetails }) {
                     )}
                   </Show>
                   <span class="min-w-0 truncate">{readingWhere(r())}</span>
+                </p>
+              )}
+            </Show>
+            {/* How long it's been read for, from the reading log. */}
+            <Show when={logTotals().get(b().id)}>
+              {(t) => (
+                <p class="text-xs text-muted">
+                  <button
+                    class="cursor-pointer hover:text-link hover:underline"
+                    title="Open the reading log"
+                    onClick={() => setLogOpen(true)}
+                  >
+                    {totalsLine(t())}
+                  </button>
                 </p>
               )}
             </Show>

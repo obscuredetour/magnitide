@@ -21,6 +21,8 @@ import { ConfirmHost } from './confirm';
 import { TopBar } from './components/TopBar';
 import { selectedInOrder, shownItems, watchDevices } from './devices';
 import { watchReading } from './reading';
+import { logOpen, watchReadingLog } from './readingLog';
+import { ReadingLog } from './components/ReadingLog';
 import {
   detailsOpen,
   items,
@@ -233,6 +235,7 @@ export function App() {
     scheduleUpdateChecks();
     watchDevices();
     watchReading();
+    watchReadingLog();
     initPlugins();
     void loadThemeAddons().catch(() => {}); // the cached copy already applies
   });
@@ -308,6 +311,9 @@ export function App() {
       </Show>
       <Show when={settingsOpen()}>
         <SettingsDialog section={settingsSection()} onClose={() => setSettingsOpen(false)} />
+      </Show>
+      <Show when={logOpen()}>
+        <ReadingLog />
       </Show>
       <Show when={reading()} keyed>
         {(id) => <ComicViewer id={id} />}

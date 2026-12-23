@@ -106,6 +106,10 @@ fn update(app: &AppHandle) {
         .collect();
     state.set_devices(scans);
     let _ = app.emit(DEVICES_CHANGED_EVENT, ());
+    // What the device's reading software recorded goes into the reading log.
+    for scan in &fresh {
+        crate::reading_log::device_connected(app, scan);
+    }
     // A Kindle that has been online may have deleted the covers of books it
     // didn't get from Amazon (calibre's workaround: put them back on connect).
     for scan in fresh.iter().filter(|s| s.device.kind == DeviceKind::Kindle) {
