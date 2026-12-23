@@ -2,16 +2,17 @@
 //! software on e-readers recorded it (see `magnitide_core::readlog`). It's
 //! the app's, in its own small database, beside the synced positions.
 //!
-//! A connected e-reader with KOReader or Kobalt on it has what they recorded
-//! read as it's plugged in; KOReader's statistics file or Kobalt's database
-//! from anywhere else (a tablet, a backup) can be imported by hand. Sessions are matched to the open library's books
+//! A connected e-reader has what its reading software recorded read as it's
+//! plugged in: a Kobo's own, and KOReader's or Kobalt's on whatever they're
+//! installed on. The same files from anywhere else (a tablet, a backup) can
+//! be imported by hand. Sessions are matched to the open library's books
 //! each time the log is asked for, so they follow library switches.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use magnitide_core::devices::Scan;
-use magnitide_core::readlog::{self, LogImport, ReadingLog, Session, Source, kobalt, koreader};
+use magnitide_core::readlog::{self, LogImport, ReadingLog, Session, Source, kobalt, kobo, koreader};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use ts_rs::TS;
@@ -52,11 +53,14 @@ fn log_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 /// Read a reader's own record of reading into the log: Kobalt's database,
-/// or else KOReader's statistics file. `device` is where it came from, when
-/// that's a connected e-reader. Blocking.
+/// Kobo's, or else KOReader's statistics file. `device` is where it came
+/// from, when that's a connected e-reader. Blocking.
 fn import_file(app: &AppHandle, file: &Path, device: Option<&Scan>) -> Result<LogImport, String> {
+    let root = device.map(|s| s.device.root.as_path());
     let (source, books) = if kobalt::is_database(file) {
-        (Source::Kobalt, kobalt::read(file, device.map(|s| s.device.root.as_path())))
+        (Source::Kobalt, kobalt::read(file, root))
+    } else if kobo::is_database(file) {
+        (Source::Kobo, kobo::read(file, root))
     } else {
         (Source::KoReader, koreader::read(file))
     };
@@ -72,10 +76,12 @@ fn import_file(app: &AppHandle, file: &Path, device: Option<&Scan>) -> Result<Lo
 }
 
 /// A device was just connected: take in what its reading software recorded
-/// (KOReader's, Kobalt's, or both). Blocking (on the device watcher's thread).
+/// (KOReader's, Kobalt's, Kobo's own: whichever are there). Blocking (on the
+/// device watcher's thread).
 pub fn device_connected(app: &AppHandle, scan: &Scan) {
     let root = &scan.device.root;
-    for file in [koreader::statistics_on(root), kobalt::database_on(root)].into_iter().flatten() {
+    let files = [koreader::statistics_on(root), kobalt::database_on(root), kobo::database_on(root)];
+    for file in files.into_iter().flatten() {
         if let Err(e) = import_file(app, &file, Some(scan)) {
             eprintln!("reading {} on {}: {e}", file.display(), scan.device.name);
         }
@@ -115,8 +121,8 @@ pub async fn reading_log(app: AppHandle, state: State<'_, AppState>) -> CmdResul
     .map_err(|e: magnitide_core::Error| e.to_string())
 }
 
-/// Import a file picked by hand: KOReader's statistics (`statistics.sqlite3`)
-/// or Kobalt's database (`kobalt.sqlite`).
+/// Import a file picked by hand: KOReader's statistics (`statistics.sqlite3`),
+/// Kobalt's database (`kobalt.sqlite`) or Kobo's (`KoboReader.sqlite`).
 #[tauri::command]
 pub async fn import_reading_statistics(app: AppHandle, path: String) -> CmdResult<LogImport> {
     tauri::async_runtime::spawn_blocking(move || import_file(&app, Path::new(&path), None))

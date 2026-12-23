@@ -137,9 +137,10 @@ export function ReadingLog() {
           <div class="m-auto max-w-md px-6 text-center text-sm text-muted">
             <p class="mb-2 text-fg">No reading recorded yet.</p>
             <p>
-              Plug in an e-reader with KOReader or Kobalt on it and what they recorded is read as it connects. From a
-              tablet or a backup, import KOReader’s <span class="select-text">settings/statistics.sqlite3</span> or
-              Kobalt’s <span class="select-text">kobalt.sqlite</span> with the button above.
+              Plug in a Kobo, or an e-reader with KOReader or Kobalt on it, and what it recorded is read as it connects.
+              From a tablet or a backup, import KOReader’s <span class="select-text">settings/statistics.sqlite3</span>,
+              Kobalt’s <span class="select-text">kobalt.sqlite</span> or Kobo’s{' '}
+              <span class="select-text">KoboReader.sqlite</span> with the button above.
             </p>
           </div>
         }

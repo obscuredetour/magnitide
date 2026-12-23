@@ -6,7 +6,8 @@
 //! The unit is a session: one sitting with one book. Each kind of reader
 //! records reading its own way, so each has an importer that turns what it
 //! keeps into sessions ([`koreader`] puts them together from KOReader's
-//! page-by-page statistics; [`kobalt`] takes the sessions Kobalt keeps). A
+//! page-by-page statistics; [`kobalt`] takes the sessions Kobalt keeps;
+//! [`kobo`] reads when Kobo's own software opened and closed each book). A
 //! book is known by KOReader's fingerprint of the file that was opened
 //! ([`crate::fingerprint`]) where there is one, whichever reader it was,
 //! with its title and authors kept beside it for books no fingerprint finds.
@@ -28,6 +29,7 @@ use serde::Serialize;
 use crate::error::Result;
 
 pub mod kobalt;
+pub mod kobo;
 pub mod koreader;
 
 /// The store's schema version (`PRAGMA user_version`).
@@ -40,6 +42,8 @@ const SCHEMA: i64 = 1;
 pub enum Source {
     KoReader,
     Kobalt,
+    /// Kobo's own software.
+    Kobo,
 }
 
 impl Source {
@@ -47,6 +51,7 @@ impl Source {
         match self {
             Source::KoReader => "koreader",
             Source::Kobalt => "kobalt",
+            Source::Kobo => "kobo",
         }
     }
 
@@ -54,6 +59,7 @@ impl Source {
         match s {
             "koreader" => Some(Source::KoReader),
             "kobalt" => Some(Source::Kobalt),
+            "kobo" => Some(Source::Kobo),
             _ => None,
         }
     }
@@ -208,6 +214,29 @@ impl ReadingLog {
             report.sessions += sessions.len();
             let id = document_id(&tx, document)?;
             for s in sessions {
+                // Kobalt reads inside Kobo's software, which records a
+                // sitting of its own for the same reading: Kobalt's, which
+                // leaves out its menus and sleep, is the one kept.
+                match source {
+                    Source::Kobalt => {
+                        tx.execute(
+                            "DELETE FROM sessions WHERE source = 'kobo' AND started <= ?2 AND ended >= ?1",
+                            params![s.started, s.ended],
+                        )?;
+                    }
+                    Source::Kobo => {
+                        let kobalts: bool = tx.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM sessions
+                             WHERE source = 'kobalt' AND started <= ?2 AND ended >= ?1)",
+                            params![s.started, s.ended],
+                            |r| r.get(0),
+                        )?;
+                        if kobalts {
+                            continue;
+                        }
+                    }
+                    Source::KoReader => {}
+                }
                 if let Some(external) = &s.id {
                     // It stays with the book it was first filed under: the
                     // reader may name that book less well next time (its file
@@ -347,6 +376,18 @@ impl Drop for Snapshot {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// The file a Kobo's software names by where it is on the device itself
+/// ("file:///mnt/onboard/Author/Book.epub"), on the device mounted at `root`.
+pub(crate) fn on_device(root: &Path, url: &str) -> Option<PathBuf> {
+    let rel = url.strip_prefix("file:///mnt/onboard/")?;
+    // Nothing outside the device, whatever the database says.
+    if rel.split('/').any(|part| part == "..") {
+        return None;
+    }
+    let path = rel.split('/').fold(root.to_path_buf(), |p, part| p.join(part));
+    path.is_file().then_some(path)
 }
 
 /// The columns `table` has in `conn`'s database (none if it isn't there).

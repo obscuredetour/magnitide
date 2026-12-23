@@ -313,12 +313,12 @@ export const api = {
   readingStates: () => invoke<BookReading[]>('reading_states'),
   /** The reading log (sessions e-readers recorded), its books matched to the open library's. */
   readingLog: () => invoke<ReadingLogData>('reading_log'),
-  /** Read KOReader's statistics file or Kobalt's database into the reading log. */
+  /** Read KOReader's statistics file, Kobalt's database or Kobo's into the reading log. */
   importReadingStatistics: (path: string) => invoke<LogImport>('import_reading_statistics', { path }),
-  /** KOReader's statistics file (settings/statistics.sqlite3) or Kobalt's database (kobalt.sqlite); null when cancelled. */
+  /** A reader's own record: statistics.sqlite3 (KOReader), kobalt.sqlite or KoboReader.sqlite; null when cancelled. */
   async chooseStatisticsFile(): Promise<string | null> {
     const picked = await open({
-      title: 'Choose KOReader’s statistics.sqlite3 or Kobalt’s kobalt.sqlite',
+      title: 'Choose statistics.sqlite3 (KOReader), kobalt.sqlite or KoboReader.sqlite',
       multiple: false,
       filters: [{ name: 'Reading statistics', extensions: ['sqlite3', 'sqlite', 'db'] }],
     });

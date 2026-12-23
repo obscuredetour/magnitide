@@ -3,4 +3,4 @@
 /**
  * What recorded a session.
  */
-export type Source = "koreader" | "kobalt";
+export type Source = "koreader" | "kobalt" | "kobo";

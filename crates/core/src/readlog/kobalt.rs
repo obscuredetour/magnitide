@@ -23,16 +23,12 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
-use super::{Document, NewSession, Snapshot, columns};
+use super::{Document, NewSession, Snapshot, columns, on_device};
 use crate::error::{Error, Result};
 use crate::fingerprint::partial_md5;
 
 /// Kobalt's SQLite application id: "KAN1".
 const APPLICATION_ID: u32 = 0x4B41_4E31;
-
-/// Where the device's storage is mounted on the device itself, as Kobalt
-/// names files ("file:///mnt/onboard/Author/Book.epub").
-const ONBOARD: &str = "/mnt/onboard/";
 
 /// Kobalt's database on a device mounted at `root`, if it's there.
 pub fn database_on(root: &Path) -> Option<PathBuf> {
@@ -136,17 +132,6 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
         });
     }
     Ok(books.into_values().map(|b| (b.document, b.sessions)).collect())
-}
-
-/// The file Kobalt calls `source_key`, on the device mounted at `root`.
-fn on_device(root: &Path, source_key: &str) -> Option<PathBuf> {
-    let rel = source_key.strip_prefix("file://")?.strip_prefix(ONBOARD)?;
-    // Nothing outside the device, whatever the database says.
-    if rel.split('/').any(|part| part == "..") {
-        return None;
-    }
-    let path = rel.split('/').fold(root.to_path_buf(), |p, part| p.join(part));
-    path.is_file().then_some(path)
 }
 
 #[cfg(test)]
