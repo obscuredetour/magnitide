@@ -171,6 +171,54 @@ export function yearTotals(days: Day[], year: number): { secs: number; days: num
   return { secs: inYear.reduce((n, d) => n + d.secs, 0), days: inYear.length, books: books.size };
 }
 
+/** A book's reading in a year: its time and the days it was read on. */
+export type YearBook = { book: LoggedBook; secs: number; days: number };
+
+/** The books read in a year, the most read first. */
+export function yearBooks(days: Day[], year: number): YearBook[] {
+  const books = new Map<number, YearBook>();
+  for (const d of days) {
+    if (!d.day.startsWith(`${year}-`)) continue;
+    for (const e of d.entries) {
+      const b = books.get(e.book.id) ?? { book: e.book, secs: 0, days: 0 };
+      b.secs += e.secs;
+      b.days += 1;
+      books.set(e.book.id, b);
+    }
+  }
+  return [...books.values()].sort((a, b) => b.secs - a.secs);
+}
+
+/** The most a book was read in two days running: when, and whether both days had any. */
+export type Binge = { book: LoggedBook; secs: number; day: string; twoDays: boolean };
+
+/**
+ * Each book's biggest two days running that start in a year, the biggest
+ * first: the books that couldn't be put down.
+ */
+export function binges(days: Day[], year: number): Binge[] {
+  // Book → day → seconds, over every year: a pair can run into January.
+  const read = new Map<number, { book: LoggedBook; on: Map<string, number> }>();
+  for (const d of days) {
+    for (const e of d.entries) {
+      const b = read.get(e.book.id) ?? { book: e.book, on: new Map<string, number>() };
+      b.on.set(d.day, e.secs);
+      read.set(e.book.id, b);
+    }
+  }
+  const best: Binge[] = [];
+  for (const { book, on } of read.values()) {
+    let top: Binge | null = null;
+    for (const [day, secs] of on) {
+      if (!day.startsWith(`${year}-`)) continue;
+      const next = on.get(addDays(day, 1)) ?? 0;
+      if (!top || secs + next > top.secs) top = { book, secs: secs + next, day, twoDays: next > 0 };
+    }
+    if (top) best.push(top);
+  }
+  return best.sort((a, b) => b.secs - a.secs);
+}
+
 /** The years the log covers, through this one, newest first. */
 export function logYears(days: Day[]): number[] {
   const now = new Date().getFullYear();

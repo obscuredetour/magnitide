@@ -1,10 +1,14 @@
-import { createMemo, createSignal, For, type JSX, Show } from 'solid-js';
+import { createMemo, createResource, createSignal, For, type JSX, Show } from 'solid-js';
 
-import type { LoggedBook } from '../api';
+import { api, type LoggedBook } from '../api';
 import { secondaryButton } from '../buttons';
-import { items, setDetailsOpen, setSelectedId } from '../library';
+import { editRevision, items, library, setDetailsOpen, setSelectedId } from '../library';
 import { percent, progressOf, readingOf } from '../reading';
 import {
+  type Binge,
+  binges,
+  type YearBook,
+  yearBooks,
   currentlyReading,
   type Day,
   dayOf,
@@ -239,12 +243,12 @@ function Week() {
   const most = () => Math.max(1, ...week().map((d) => d.secs));
   const total = () => week().reduce((n, d) => n + d.secs, 0);
   return (
-    <section class={card}>
+    <section class={`${card} flex flex-1 flex-col`}>
       <h3 class={cardTitle}>
         Last 7 Days
         <span class="font-normal"> · {total() ? duration(total()) : 'nothing read'}</span>
       </h3>
-      <div class="flex h-28 items-end gap-2">
+      <div class="flex min-h-20 flex-1 items-end gap-2">
         <For each={week()}>
           {(d, i) => (
             <div
@@ -269,11 +273,118 @@ function Week() {
   );
 }
 
+/** Rows a ranked card shows. */
+const TOP = 5;
+
+/** A ranked card's row: a book (or a series, with no cover), what's said of it, and its figure. */
+function Ranked(props: { book?: LoggedBook; title: JSX.Element; note: string; value: string }) {
+  return (
+    <li class="flex items-center gap-2.5">
+      <Show when={props.book}>{(b) => <Thumb book={b()} class="h-9 w-6" />}</Show>
+      <div class="min-w-0 flex-1">
+        <p class="truncate text-sm">{props.title}</p>
+        <p class="truncate text-xs text-muted">{props.note}</p>
+      </div>
+      <span class="flex-none text-right text-sm whitespace-nowrap text-muted tabular-nums">{props.value}</span>
+    </li>
+  );
+}
+
+/** The year's books by the time they were given. */
+function MostRead(props: { books: YearBook[]; year: number }) {
+  return (
+    <section class={card}>
+      <h3 class={cardTitle}>Most Read in {props.year}</h3>
+      <ul class="space-y-2.5">
+        <For each={props.books.slice(0, TOP)}>
+          {(b) => (
+            <Ranked
+              book={b.book}
+              title={<Title bookId={b.book.bookId} title={b.book.title} />}
+              note={[b.book.authors.join(', '), `over ${plural(b.days, 'day', 'days')}`].filter(Boolean).join(' · ')}
+              value={duration(b.secs)}
+            />
+          )}
+        </For>
+      </ul>
+    </section>
+  );
+}
+
+/** The books that couldn't be put down: the most of one book in two days running. */
+function Binges(props: { days: Day[]; year: number }) {
+  // Under an hour isn't one.
+  const top = createMemo(() =>
+    binges(props.days, props.year)
+      .filter((b) => b.secs >= 3600)
+      .slice(0, TOP),
+  );
+  const when = (b: Binge) => {
+    const from = dayLabel(b.day, { day: 'numeric', month: 'short' });
+    return b.twoDays ? `${from} and the day after` : `${from}, in a day`;
+  };
+  return (
+    <Show when={top().length}>
+      <section class={card}>
+        <h3 class={cardTitle} title="The most of one book in two days running">
+          Fastest Reading
+        </h3>
+        <ul class="space-y-2.5">
+          <For each={top()}>
+            {(b) => (
+              <Ranked
+                book={b.book}
+                title={<Title bookId={b.book.bookId} title={b.book.title} />}
+                note={when(b)}
+                value={duration(b.secs)}
+              />
+            )}
+          </For>
+        </ul>
+      </section>
+    </Show>
+  );
+}
+
+/** The year's series: how many of each one's books were read, and for how long. */
+function SeriesRead(props: { books: YearBook[]; year: number }) {
+  // Every book's series, whatever the library's list is narrowed to (`items` follows its search).
+  const [seriesOf] = createResource(
+    () => [library(), editRevision()] as const,
+    async ([lib]) => {
+      const rows = lib ? await api.listBooks('', 'title', 'asc', null).catch(() => []) : [];
+      return new Map(rows.flatMap((b) => (b.series ? [[b.id, b.series] as const] : [])));
+    },
+  );
+  const series = createMemo(() => {
+    const all = new Map<string, { name: string; books: number; secs: number }>();
+    for (const b of props.books) {
+      const name = b.book.bookId == null ? undefined : seriesOf()?.get(b.book.bookId);
+      if (!name) continue;
+      const s = all.get(name) ?? { name, books: 0, secs: 0 };
+      s.books += 1;
+      s.secs += b.secs;
+      all.set(name, s);
+    }
+    return [...all.values()].sort((a, b) => b.secs - a.secs).slice(0, TOP);
+  });
+  return (
+    <Show when={series().length}>
+      <section class={card}>
+        <h3 class={cardTitle}>Series in {props.year}</h3>
+        <ul class="space-y-2.5">
+          <For each={series()}>
+            {(s) => <Ranked title={s.name} note={plural(s.books, 'book', 'books')} value={duration(s.secs)} />}
+          </For>
+        </ul>
+      </section>
+    </Show>
+  );
+}
+
 /** The year's days with reading, newest first: each day's books and time. */
 function Days(props: { days: Day[] }) {
   const [shown, setShown] = createSignal(PAGE);
-  /** The most one book was read in a day, which the bars are measured against. */
-  const longest = createMemo(() => Math.max(1, ...props.days.flatMap((d) => d.entries.map((e) => e.secs))));
   return (
     <section class={`${card} min-w-0`}>
       <h3 class={cardTitle}>Days</h3>
@@ -315,13 +426,6 @@ function Days(props: { days: Day[] }) {
                                 .join(' · ')}
                             </p>
                           </div>
-                          {/* Against the year's longest: how much of a day it was. */}
-                          <div class="h-1.5 w-20 flex-none overflow-hidden rounded-full bg-element max-[1000px]:hidden">
-                            <div
-                              class="h-full rounded-full bg-accent/70"
-                              style={{ width: `${Math.max(3, (e.secs / longest()) * 100)}%` }}
-                            />
-                          </div>
                           <span class="w-14 flex-none text-right text-sm whitespace-nowrap text-muted tabular-nums">
                             {/* The words for it ("under a minute") don't fit the column. */}
                             {e.secs < 60 ? '<1m' : duration(e.secs)}
@@ -356,6 +460,7 @@ export function ReadingPage() {
   const run = createMemo(() => streaks(logDays()));
   const year = createMemo(() => yearTotals(logDays(), logYear()));
   const days = createMemo(() => logDays().filter((d) => d.day.startsWith(`${logYear()}-`)));
+  const books = createMemo(() => yearBooks(logDays(), logYear()));
 
   return (
     <Show
@@ -375,16 +480,22 @@ export function ReadingPage() {
       <div class="relative min-h-0 flex-1 overflow-y-auto">
         <ScrollLine />
         <div class="mx-auto max-w-[1080px] space-y-4 p-6">
-          <div class="grid grid-cols-[minmax(0,5fr)_minmax(0,4fr)] items-start gap-4 max-[820px]:grid-cols-1">
+          {/* Now, side by side and as tall as each other: what's being read,
+              and the numbers with the week under them (which takes up
+              whatever height the books beside it need). */}
+          <div class="grid grid-cols-[minmax(0,5fr)_minmax(0,4fr)] gap-4 max-[820px]:grid-cols-1">
             <CurrentlyReading />
-            <div class="grid grid-cols-2 gap-3">
-              <Tile
-                value={plural(run().current, 'day', 'days')}
-                label={`In a row · best ${plural(run().best, 'day', 'days')}`}
-              />
-              <Tile value={year().secs ? duration(year().secs) : '0m'} label={`Read in ${logYear()}`} />
-              <Tile value={year().days.toLocaleString()} label={`Days read in ${logYear()}`} />
-              <Tile value={year().books.toLocaleString()} label={`Books opened in ${logYear()}`} />
+            <div class="flex min-w-0 flex-col gap-3">
+              <div class="grid grid-cols-2 gap-3">
+                <Tile
+                  value={plural(run().current, 'day', 'days')}
+                  label={`In a row · best ${plural(run().best, 'day', 'days')}`}
+                />
+                <Tile value={year().secs ? duration(year().secs) : '0m'} label={`Read in ${logYear()}`} />
+                <Tile value={year().days.toLocaleString()} label={`Days read in ${logYear()}`} />
+                <Tile value={year().books.toLocaleString()} label={`Books opened in ${logYear()}`} />
+              </div>
+              <Week />
             </div>
           </div>
 
@@ -393,9 +504,16 @@ export function ReadingPage() {
             <YearGrid days={logDays()} year={logYear()} />
           </section>
 
-          <div class="grid grid-cols-[minmax(0,4fr)_minmax(0,5fr)] items-start gap-4 max-[820px]:grid-cols-1">
-            <Week />
+          {/* The year, book by book: day by day, and beside that what stands out of it. */}
+          <div class="grid grid-cols-[minmax(0,5fr)_minmax(0,4fr)] items-start gap-4 max-[820px]:grid-cols-1">
             <Days days={days()} />
+            <div class="flex min-w-0 flex-col gap-4">
+              <Show when={books().length}>
+                <MostRead books={books()} year={logYear()} />
+              </Show>
+              <Binges days={logDays()} year={logYear()} />
+              <SeriesRead books={books()} year={logYear()} />
+            </div>
           </div>
         </div>
       </div>
