@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, Show } from 'solid-js';
 import Barcode from 'lucide-solid/icons/barcode';
 import Building from 'lucide-solid/icons/building';
 import ChevronRight from 'lucide-solid/icons/chevron-right';
+import CircleDashed from 'lucide-solid/icons/circle-dashed';
 import FileText from 'lucide-solid/icons/file-text';
 import Languages from 'lucide-solid/icons/languages';
 import Layers from 'lucide-solid/icons/layers';
@@ -19,9 +20,14 @@ import {
   type FacetKey,
   facets,
   isActive,
+  missing,
+  missingLabel,
+  missingOpen,
+  missingQuery,
   noneQuery,
   openBrowsePanel,
   toggleExpanded,
+  toggleMissing,
   toggleSearch,
   valueQuery,
 } from '../browse';
@@ -63,6 +69,7 @@ export function Browse() {
           />
         )}
       </For>
+      <Missing />
       <Show when={menu()}>
         {(m) => (
           <ContextMenu label={m().c.label} x={m().x} y={m().y} onClose={() => setMenu(null)}>
@@ -74,6 +81,65 @@ export function Browse() {
             <MenuItem onSelect={() => openBrowsePanel(m().c.key)}>Open in Panel</MenuItem>
           </ContextMenu>
         )}
+      </Show>
+    </div>
+  );
+}
+
+/**
+ * What books lack that every book should have (a cover, a description, …),
+ * the most lacked first, each a filter to the books to fix. What nothing
+ * lacks is one faint line, so the list is only what needs doing.
+ */
+function Missing() {
+  const lacked = createMemo(() => (missing() ?? []).filter((v) => v.count > 0));
+  const complete = createMemo(() =>
+    (missing() ?? []).filter((v) => v.count === 0).map((v) => missingLabel(v.value).toLowerCase()),
+  );
+  return (
+    <div>
+      <div class="flex h-7 items-center gap-1 rounded-control pr-1 pl-1 text-sm hover:bg-hover">
+        <button
+          class="flex min-w-0 flex-1 cursor-default items-center gap-2 text-left outline-none"
+          aria-expanded={missingOpen()}
+          onClick={toggleMissing}
+        >
+          <span
+            class="flex flex-none text-faint transition-transform duration-150"
+            classList={{ 'rotate-90': missingOpen() }}
+          >
+            <Icon of={ChevronRight} size={12} />
+          </span>
+          <Icon of={CircleDashed} class="flex-none text-muted" />
+          <span class="min-w-0 flex-1 truncate">Missing</span>
+        </button>
+        <span
+          class="min-w-6 px-1 text-right text-xs text-faint tabular-nums"
+          title="Details that some books don't have"
+        >
+          {lacked().length.toLocaleString()}
+        </span>
+      </div>
+      <Show when={missingOpen()}>
+        <For each={lacked()}>
+          {(v) => (
+            <button
+              class={valueRow}
+              aria-current={isActive(missingQuery(v.value))}
+              title={`Books with no ${missingLabel(v.value).toLowerCase()}`}
+              onClick={() => toggleSearch(missingQuery(v.value))}
+            >
+              <span class="min-w-0 flex-1 truncate">{missingLabel(v.value)}</span>
+              <span class="text-[11px] text-faint tabular-nums">{v.count.toLocaleString()}</span>
+            </button>
+          )}
+        </For>
+        <Show when={complete().length}>
+          <p class="py-1 pr-2 pl-8 text-xs text-faint">
+            {lacked().length ? 'On every book: ' : 'Nothing is missing: every book has its '}
+            {complete().join(', ')}.
+          </p>
+        </Show>
       </Show>
     </div>
   );

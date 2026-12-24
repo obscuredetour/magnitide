@@ -221,6 +221,7 @@ fn main() {
             commands::add_to_shelf,
             commands::make_shelves,
             commands::facets,
+            commands::missing,
             commands::merge_values,
             commands::split_tags,
             commands::remove_values,

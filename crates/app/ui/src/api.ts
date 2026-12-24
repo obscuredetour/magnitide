@@ -273,6 +273,9 @@ export const api = {
   /** The library's values by kind (authors, tags, …) with how many books have each, most common first. */
   facets: () => invoke<Facets>('facets'),
 
+  /** How many books lack each detail every book should have, by search field (`-field:` finds them), the most lacked first. */
+  missing: () => invoke<FacetValue[]>('missing'),
+
   /** Every book with any of the `from` names gets `to` instead (tags, series, publishers, identifier schemes). */
   mergeValues: (field: ValueField, from: string[], to: string) =>
     invoke<MergeReport>('merge_values', { field, from, to }),
