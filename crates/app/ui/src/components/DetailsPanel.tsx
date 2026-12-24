@@ -83,7 +83,7 @@ export function DetailsPanel(props: Props) {
   return (
     <aside
       ref={(el) => widthFlags(el, { wide: 416 })}
-      class="group/details relative flex-none animate-slide-in border-l border-line cover-blend select-text max-[760px]:absolute max-[760px]:inset-y-0 max-[760px]:right-0 max-[760px]:w-[min(28rem,100%-2rem)]! max-[760px]:max-w-full! max-[760px]:shadow-lift"
+      class="group/details relative isolate flex-none animate-slide-in border-l border-line select-text max-[760px]:absolute max-[760px]:inset-y-0 max-[760px]:right-0 max-[760px]:w-[min(28rem,100%-2rem)]! max-[760px]:max-w-full! max-[760px]:shadow-lift"
       // The list keeps at least 320px beside it.
       style={{
         width: `${detailsWidth()}px`,
@@ -94,6 +94,13 @@ export function DetailsPanel(props: Props) {
       }}
       aria-label="Book details"
     >
+      {/* Its colour, which runs up behind the toolbar (see-through, TopBar.tsx)
+          to the window's top, so the toolbar sits over the panel and the
+          panel's edge isn't a second line under it. */}
+      <div
+        class="pointer-events-none absolute -top-(--topbar-h) right-0 bottom-0 -left-px -z-1 border-l border-line cover-blend"
+        aria-hidden="true"
+      />
       <ResizeHandle />
       <div class="h-full overflow-y-auto" ref={scroller}>
         <div class="absolute top-2.5 right-2.5 z-1 flex flex-col items-center gap-1.5">

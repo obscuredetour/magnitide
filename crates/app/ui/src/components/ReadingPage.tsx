@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, type JSX, Show } from 'solid-js';
 
+import type { LoggedBook } from '../api';
 import { secondaryButton } from '../buttons';
 import { items, setDetailsOpen, setSelectedId } from '../library';
 import { percent, progressOf, readingOf } from '../reading';
@@ -19,6 +20,7 @@ import {
 import { setPage } from '../view';
 import { plural } from '../writeback';
 import { Cover } from './Cover';
+import { ScrollLine } from './ScrollLine';
 
 /** Days listed before "Show Earlier". */
 const PAGE = 30;
@@ -59,6 +61,26 @@ function Title(props: { bookId: number | null; title: string }) {
         </button>
       )}
     </Show>
+  );
+}
+
+/** A logged book's cover, small; a plain block when the open library doesn't have the book. */
+function Thumb(props: { book: LoggedBook; class: string }) {
+  return (
+    <div class={`relative flex-none overflow-hidden rounded-[2px] bg-element ${props.class}`}>
+      <Show when={props.book.bookId}>
+        {(id) => (
+          <Cover
+            id={id()}
+            title={props.book.title}
+            authors={props.book.authors.join(', ')}
+            hasCover={items().find((b) => b.id === id())?.hasCover ?? true}
+            size="thumb"
+            compact
+          />
+        )}
+      </Show>
+    </div>
   );
 }
 
@@ -250,46 +272,66 @@ function Week() {
 /** The year's days with reading, newest first: each day's books and time. */
 function Days(props: { days: Day[] }) {
   const [shown, setShown] = createSignal(PAGE);
+  /** The most one book was read in a day, which the bars are measured against. */
+  const longest = createMemo(() => Math.max(1, ...props.days.flatMap((d) => d.entries.map((e) => e.secs))));
   return (
     <section class={`${card} min-w-0`}>
       <h3 class={cardTitle}>Days</h3>
       <Show when={props.days.length} fallback={<p class="text-sm text-muted">Nothing read this year.</p>}>
-        <div class="space-y-4">
+        <div>
           <For each={props.days.slice(0, shown())}>
-            {(d) => (
-              <div>
-                <h4 class="mb-1 flex items-baseline gap-2 border-b border-line pb-1 text-xs font-semibold">
-                  <span class="flex-1">{dayLabel(d.day, { weekday: 'long', day: 'numeric', month: 'long' })}</span>
-                  <span class="font-normal text-muted tabular-nums">{duration(d.secs)}</span>
-                </h4>
-                <ul>
-                  <For each={d.entries}>
-                    {(e) => (
-                      <li class="flex items-baseline gap-3 py-1 text-sm">
-                        <span class="min-w-0 flex-1 truncate">
-                          <Title bookId={e.book.bookId} title={e.book.title} />
-                          <Show when={e.book.authors.length}>
-                            <span class="text-muted"> · {e.book.authors.join(', ')}</span>
-                          </Show>
-                          <Show when={e.book.bookId == null}>
-                            <span class="text-faint" title="No book in the open library matches it">
-                              {' '}
-                              · not in this library
-                            </span>
-                          </Show>
-                        </span>
-                        {/* Not every reader counts pages (Kobo's and Kobalt don't). */}
-                        <Show when={e.pages}>
-                          <span class="flex-none text-xs text-faint tabular-nums">
-                            {plural(e.pages, 'page', 'pages')}
+            {(d, i) => (
+              <>
+                {/* A heading where the month changes. */}
+                <Show when={props.days[i() - 1]?.day.slice(0, 7) !== d.day.slice(0, 7)}>
+                  <h4 class="mt-5 mb-1.5 text-xs font-semibold first:mt-0">{dayLabel(d.day, { month: 'long' })}</h4>
+                </Show>
+                <div
+                  class="flex gap-3 border-t border-line py-2.5"
+                  title={`${dayLabel(d.day, { weekday: 'long', day: 'numeric', month: 'long' })} · ${duration(d.secs)}`}
+                >
+                  {/* The date, as on a calendar's page. */}
+                  <div class="w-9 flex-none pt-0.5 text-center">
+                    <div class="text-[11px]/3 text-faint">{dayLabel(d.day, { weekday: 'short' })}</div>
+                    <div class="text-base/5 font-semibold tabular-nums">{Number(d.day.slice(8))}</div>
+                  </div>
+                  <ul class="min-w-0 flex-1 space-y-2">
+                    <For each={d.entries}>
+                      {(e) => (
+                        <li class="flex items-center gap-2.5">
+                          <Thumb book={e.book} class="h-9 w-6" />
+                          <div class="min-w-0 flex-1">
+                            <p class="truncate text-sm">
+                              <Title bookId={e.book.bookId} title={e.book.title} />
+                            </p>
+                            <p class="truncate text-xs text-muted">
+                              {[
+                                e.book.authors.join(', '),
+                                // Not every reader counts pages (Kobo's and Kobalt don't).
+                                e.pages ? plural(e.pages, 'page', 'pages') : '',
+                                e.book.bookId == null ? 'not in this library' : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </p>
+                          </div>
+                          {/* Against the year's longest: how much of a day it was. */}
+                          <div class="h-1.5 w-20 flex-none overflow-hidden rounded-full bg-element max-[1000px]:hidden">
+                            <div
+                              class="h-full rounded-full bg-accent/70"
+                              style={{ width: `${Math.max(3, (e.secs / longest()) * 100)}%` }}
+                            />
+                          </div>
+                          <span class="w-14 flex-none text-right text-sm whitespace-nowrap text-muted tabular-nums">
+                            {/* The words for it ("under a minute") don't fit the column. */}
+                            {e.secs < 60 ? '<1m' : duration(e.secs)}
                           </span>
-                        </Show>
-                        <span class="w-16 flex-none text-right text-muted tabular-nums">{duration(e.secs)}</span>
-                      </li>
-                    )}
-                  </For>
-                </ul>
-              </div>
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                </div>
+              </>
             )}
           </For>
         </div>
@@ -330,7 +372,8 @@ export function ReadingPage() {
         </div>
       }
     >
-      <div class="min-h-0 flex-1 overflow-y-auto">
+      <div class="relative min-h-0 flex-1 overflow-y-auto">
+        <ScrollLine />
         <div class="mx-auto max-w-[1080px] space-y-4 p-6">
           <div class="grid grid-cols-[minmax(0,5fr)_minmax(0,4fr)] items-start gap-4 max-[820px]:grid-cols-1">
             <CurrentlyReading />

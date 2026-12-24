@@ -7,6 +7,7 @@ import { library } from '../library';
 import { shelves } from '../shelves';
 import { chooseFromDevice, newOnDevice, restoreKindleCovers, syncDeviceShelves } from '../transfer';
 import { toast } from '../toast';
+import { menuAbove, sidebarRow, statusButton } from '../buttons';
 import { Menu, MenuItem, MenuLabel, MenuSeparator } from './Menu';
 import { Icon } from './Icon';
 
@@ -20,11 +21,11 @@ function DeviceIcon() {
 
 /**
  * The connected e-readers: which books are on them, and a filter to show just
- * those. `narrow` drops the name and count in narrow windows, for the
- * one-row toolbar.
+ * those. A row of the sidebar (under its own heading), or in the status bar
+ * while the sidebar is hidden.
  */
-export function DeviceMenu(props: { narrow?: boolean }) {
-  const detail = () => (props.narrow ? 'max-[1080px]:hidden' : '');
+export function DeviceMenu(props: { where: 'sidebar' | 'status' }) {
+  const side = () => props.where === 'sidebar';
   const label = () => {
     const list = devices();
     return list.length === 1 ? list[0]!.name : `${list.length} devices`;
@@ -33,24 +34,35 @@ export function DeviceMenu(props: { narrow?: boolean }) {
 
   return (
     <Show when={devices().length}>
+      <Show when={side()}>
+        <div class="px-2 pt-3 pb-1 text-[11px] font-semibold tracking-[.06em] text-muted uppercase">Devices</div>
+      </Show>
       <Menu
         label="Devices"
         title={`${label()}: ${onCount().toLocaleString()} books from this library`}
-        class="min-w-0 flex-none"
-        buttonClass="flex min-w-0 items-center gap-1.5 rounded-control px-2 py-[5px] text-sm hover:bg-hover aria-expanded:bg-hover"
-        panelClass="w-80"
+        class="min-w-0"
+        align={side() ? 'start' : 'end'}
+        buttonClass={side() ? sidebarRow : statusButton}
+        panelClass={`w-80 ${menuAbove}`}
         button={
           <>
-            <span classList={{ 'text-success': deviceFilter() === 'all', 'text-accent': deviceFilter() !== 'all' }}>
+            <span
+              class="flex-none"
+              classList={{ 'text-success': deviceFilter() === 'all', 'text-accent': deviceFilter() !== 'all' }}
+            >
               <DeviceIcon />
             </span>
-            <span class={`truncate font-medium ${detail()}`}>{label()}</span>
-            <span class={`whitespace-nowrap text-muted tabular-nums ${detail()}`}>{onCount().toLocaleString()}</span>
+            <span class="min-w-0 truncate" classList={{ 'flex-1': side() }}>
+              {label()}
+            </span>
             <Show when={deviceFilter() !== 'all'}>
-              <span class={`rounded-chip bg-accent/15 px-1.5 text-[11px] font-medium text-accent ${detail()}`}>
+              <span class="flex-none rounded-chip bg-accent/15 px-1.5 text-[11px] font-medium text-accent">
                 filtered
               </span>
             </Show>
+            <span class="flex-none whitespace-nowrap tabular-nums" classList={{ 'text-xs text-faint': side() }}>
+              {onCount().toLocaleString()}
+            </span>
           </>
         }
       >

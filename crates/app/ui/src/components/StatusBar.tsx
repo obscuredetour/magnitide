@@ -7,7 +7,10 @@ import LoaderCircle from 'lucide-solid/icons/loader-circle';
 import { shownItems } from '../devices';
 import { clearJobs, type Job, jobs, markJobsSeen, runningJob, unseenFailures } from '../jobs';
 import { library } from '../library';
+import { sidebarShown } from '../shell';
+import { DeviceMenu } from './DeviceMenu';
 import { Icon } from './Icon';
+import { LibraryMenu } from './LibraryMenu';
 import { Menu, MenuItem, MenuLabel, MenuSeparator } from './Menu';
 
 /** Detail lines shown per job; the rest are counted. */
@@ -24,9 +27,18 @@ export function StatusBar() {
       : `${shown.toLocaleString()} of ${total.toLocaleString()} ${books}`;
   };
   return (
-    <footer class="fixed inset-x-0 bottom-0 z-10 flex h-(--statusbar-h) items-center gap-3 border-t border-line bg-bg pr-2 pl-4 text-xs text-muted">
+    <footer class="fixed right-0 bottom-0 left-(--side-w) z-10 flex h-(--statusbar-h) items-center gap-3 border-t border-line bg-bg pr-2 pl-4 text-xs text-muted">
+      {/* The sidebar's foot has the library; without the sidebar, here. */}
+      <Show when={!sidebarShown()}>
+        <div class="-mr-1.5 -ml-1.5 flex min-w-0 items-center">
+          <LibraryMenu where="status" />
+        </div>
+      </Show>
       <span class="font-sans text-[12.5px] whitespace-nowrap tabular-nums">{count()}</span>
       <div class="ml-auto flex min-w-0 items-center gap-2">
+        <Show when={!sidebarShown()}>
+          <DeviceMenu where="status" />
+        </Show>
         <Show when={runningJob()}>
           {(job) => (
             <span class="flex min-w-0 items-center gap-1.5" role="status">

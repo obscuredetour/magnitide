@@ -48,6 +48,7 @@ import { deleteBooks } from './transfer';
 import { loadThemeAddons } from './theme';
 import { scheduleUpdateChecks } from './updates';
 import { coverSize, page, readingPageShown, setPage, setViewMode, sidebarOpen, viewMode } from './view';
+import { sidebarShown } from './shell';
 import { resetZoom, stepZoom } from './zoom';
 import { drag, dragJustEnded, startBookDrag } from './bookDrag';
 import { addToShelf, newShelfFor, refreshShelves, shelves } from './shelves';
@@ -226,6 +227,9 @@ export function App() {
     );
   };
 
+  // The sidebar runs the window's height; the rest starts beside it (--side-w, styles.css).
+  createEffect(() => document.documentElement.toggleAttribute('data-sidebar', sidebarShown()));
+
   // Shelf counts follow the books (deleting, merging, adding).
   createEffect(on([items, library], () => void refreshShelves()));
 
@@ -258,7 +262,10 @@ export function App() {
       <TopBar searchRef={(el) => (searchInput = el)} onLeaveSearch={leaveSearch} onOpenSettings={openSettings} />
       <Switch>
         <Match when={status().kind === 'ready'}>
-          <main class="fixed inset-x-0 top-(--topbar-h) bottom-(--statusbar-h) flex flex-col">
+          <Show when={sidebarOpen()}>
+            <Sidebar />
+          </Show>
+          <main class="fixed top-(--topbar-h) right-0 bottom-(--statusbar-h) left-(--side-w) flex flex-col">
             <UpdateBanner />
             <NetworkWarning />
             <Show when={page() === 'reading'}>
@@ -266,9 +273,6 @@ export function App() {
             </Show>
             {/* Kept while the Reading page shows (hidden, not unmounted), so the books are where they were on the way back. */}
             <div class="relative flex min-h-0 flex-1" classList={{ hidden: page() === 'reading' }}>
-              <Show when={sidebarOpen()}>
-                <Sidebar />
-              </Show>
               <Show when={sidebarOpen() && browsePanel()}>
                 {(key) => <BrowsePanel category={category(key())} onClose={closeBrowsePanel} />}
               </Show>

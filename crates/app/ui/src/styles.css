@@ -100,6 +100,12 @@
     --statusbar-h: 26px;
     /* Room at the first row's start for the traffic lights. */
     --lights-w: 0px;
+    /* The sidebar's width: it runs the window's height, with the toolbar,
+       the page and the status bar beside it (data-sidebar, App.tsx). */
+    --side-w: 0px;
+  }
+  :root[data-sidebar] {
+    --side-w: 13rem;
   }
   :root[data-toolbar='one-row'] {
     --topbar-h: var(--toolbar-row);
