@@ -1,13 +1,11 @@
-import { createResource, createSignal, For, Show } from 'solid-js';
+import { createSignal, For, Show } from 'solid-js';
 import LibraryBig from 'lucide-solid/icons/library-big';
 import Plus from 'lucide-solid/icons/plus';
 import SquareLibrary from 'lucide-solid/icons/square-library';
 
-import { api, type Shelf } from '../api';
+import type { Shelf } from '../api';
 import { drag } from '../bookDrag';
-import { editRevision, library, query } from '../library';
-import { formatSize } from '../sizes';
-import { plural } from '../writeback';
+import { library, query } from '../library';
 import { setSidebarMode, sidebarMode } from '../browse';
 import { activeShelf, createShelf, deleteShelf, makeShelvesFrom, renameShelf, shelves, showShelf } from '../shelves';
 import { sidebarRow } from '../buttons';
@@ -61,16 +59,6 @@ export function Sidebar(props: { onOpenSettings(section?: SettingsSection): void
   /** Nothing of the library's is marked as showing while the Reading page is. */
   const onLibrary = () => page() === 'library';
   const over = (target: number | 'new') => drag()?.over === target;
-  // Totals along the bottom. They follow the catalog: opening, adding and
-  // deleting (library) and edits (editRevision), as devices.ts does.
-  const [stats] = createResource(
-    () => [library(), editRevision()] as const,
-    ([lib]) => (lib ? api.libraryStats().catch(() => null) : null),
-  );
-  const formatLine = () =>
-    stats()
-      ?.formats.map((f) => `${f.format} ${f.count.toLocaleString()}`)
-      .join(' · ') ?? '';
 
   return (
     <nav
@@ -201,23 +189,6 @@ export function Sidebar(props: { onOpenSettings(section?: SettingsSection): void
           <Show when={!shelves().length && !creating() && !drag()}>
             <p class="px-2 pt-1 text-xs text-faint">Make a shelf with +, then drag books onto it.</p>
           </Show>
-        </Show>
-
-        <Show when={stats()}>
-          {(s) => (
-            <div
-              class="mt-auto space-y-0.5 px-2 pt-6 pb-1 text-[11px]/4 text-faint tabular-nums"
-              aria-label="Library totals"
-            >
-              <p>
-                {plural(s().authors, 'author', 'authors')} · {plural(s().series, 'series', 'series')}
-              </p>
-              <p class="truncate" title={formatLine().replaceAll(' · ', '\n')}>
-                {formatLine()}
-              </p>
-              <p>{formatSize(s().totalBytes)}</p>
-            </div>
-          )}
         </Show>
       </div>
 
