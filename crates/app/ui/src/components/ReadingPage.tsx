@@ -17,6 +17,8 @@ import {
   logDays,
   logReadings,
   logYear,
+  readingLog,
+  rhythm,
   streaks,
   today,
   yearTotals,
@@ -273,6 +275,94 @@ function Week() {
   );
 }
 
+/** A weekday's name: 0 is Monday. */
+const weekdayName = (weekday: number, form: 'short' | 'long') =>
+  new Date(2024, 0, 1 + weekday).toLocaleDateString(undefined, { weekday: form });
+/** An hour of the day as the clock says it ("8 PM", "20"). */
+const hourName = (hour: number) => new Date(2024, 0, 1, hour % 24).toLocaleTimeString(undefined, { hour: 'numeric' });
+
+/**
+ * When in the week the year's reading happens: a dot for each hour of each
+ * weekday, bigger and brighter the more was read then, with every weekday's
+ * total for the hour as a bar above.
+ */
+function ReadingRhythm(props: { year: number }) {
+  const r = createMemo(() => rhythm(readingLog().sessions, props.year));
+  const most = createMemo(() => Math.max(1, ...r().hours.flat()));
+  const byHour = createMemo(() => Array.from({ length: 24 }, (_, h) => r().hours.reduce((n, day) => n + day[h]!, 0)));
+  const mostInAnHour = () => Math.max(1, ...byHour());
+  const cells = 'grid flex-1 grid-cols-[repeat(24,minmax(0,1fr))]';
+  return (
+    <Show when={r().peak}>
+      {(peak) => (
+        <section class={card}>
+          <h3 class={cardTitle}>
+            Reading Rhythm
+            <span class="font-normal">
+              {' '}
+              · mostly {hourName(peak().hour)} to {hourName(peak().hour + 3)}, and most on{' '}
+              {weekdayName(peak().weekday, 'long')}s
+            </span>
+          </h3>
+          <div class="flex items-end gap-2">
+            <span class="w-9 flex-none" />
+            <div class={`${cells} h-9 items-end`}>
+              <For each={byHour()}>
+                {(secs, h) => (
+                  <div
+                    class="mx-auto w-3/5 rounded-t-[2px] bg-accent/45"
+                    style={{ height: secs ? `${Math.max(3, (secs / mostInAnHour()) * 100)}%` : '0' }}
+                    title={`${hourName(h())} · ${duration(Math.round(secs))}`}
+                  />
+                )}
+              </For>
+            </div>
+          </div>
+          <For each={r().hours}>
+            {(day, weekday) => (
+              <div class="flex items-center gap-2">
+                <span class="w-9 flex-none text-[11px] text-faint">{weekdayName(weekday(), 'short')}</span>
+                <div class={`${cells} h-6 items-center`}>
+                  <For each={day}>
+                    {(secs, h) => (
+                      <div
+                        class="grid h-full place-items-center"
+                        title={`${weekdayName(weekday(), 'long')} ${hourName(h())} · ${
+                          secs >= 1 ? duration(Math.round(secs)) : 'nothing read'
+                        }`}
+                      >
+                        <Show when={secs >= 1}>
+                          {/* By area, as the eye reads a dot. */}
+                          <span
+                            class="rounded-full bg-accent"
+                            style={{
+                              width: `${4 + Math.sqrt(secs / most()) * 16}px`,
+                              height: `${4 + Math.sqrt(secs / most()) * 16}px`,
+                              opacity: 0.35 + Math.sqrt(secs / most()) * 0.65,
+                            }}
+                          />
+                        </Show>
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </div>
+            )}
+          </For>
+          <div class="mt-1 flex gap-2">
+            <span class="w-9 flex-none" />
+            <div class={`${cells} text-center text-[11px] text-faint`}>
+              <For each={byHour()}>
+                {(_, h) => <span class="whitespace-nowrap">{h() % 3 === 0 ? hourName(h()) : ''}</span>}
+              </For>
+            </div>
+          </div>
+        </section>
+      )}
+    </Show>
+  );
+}
+
 /** Rows a ranked card shows. */
 const TOP = 5;
 
@@ -503,6 +593,8 @@ export function ReadingPage() {
             <h3 class={cardTitle}>{logYear()}</h3>
             <YearGrid days={logDays()} year={logYear()} />
           </section>
+
+          <ReadingRhythm year={logYear()} />
 
           {/* The year, book by book: day by day, and beside that what stands out of it. */}
           <div class="grid grid-cols-[minmax(0,5fr)_minmax(0,4fr)] items-start gap-4 max-[820px]:grid-cols-1">

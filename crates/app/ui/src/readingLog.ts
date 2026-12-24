@@ -219,6 +219,46 @@ export function binges(days: Day[], year: number): Binge[] {
   return best.sort((a, b) => b.secs - a.secs);
 }
 
+/** When in the week a year's reading happened: seconds by weekday (Monday first) and hour of the day. */
+export type Rhythm = {
+  hours: number[][];
+  /** The three hours running with the most reading (the first of them), and the weekday with the most; null with none. */
+  peak: { hour: number; weekday: number } | null;
+};
+
+/**
+ * A year's reading by weekday and hour, in the local time zone. A sitting
+ * that runs across hours gives each its share of the time actually read.
+ */
+export function rhythm(sessions: ReadingSession[], year: number): Rhythm {
+  const hours = Array.from({ length: 7 }, () => new Array<number>(24).fill(0));
+  for (const s of sessions) {
+    if (new Date(s.started * 1000).getFullYear() !== year || s.activeSecs <= 0) continue;
+    // A sitting left open for days says nothing of when: its start has it all.
+    const span = s.ended - s.started;
+    if (span <= 0 || span > 86_400) {
+      const at = new Date(s.started * 1000);
+      hours[(at.getDay() + 6) % 7]![at.getHours()]! += s.activeSecs;
+      continue;
+    }
+    for (let from = s.started; from < s.ended;) {
+      const at = new Date(from * 1000);
+      const next = new Date(at.getFullYear(), at.getMonth(), at.getDate(), at.getHours() + 1).getTime() / 1000;
+      const to = Math.min(s.ended, next > from ? next : from + 3600);
+      hours[(at.getDay() + 6) % 7]![at.getHours()]! += (s.activeSecs * (to - from)) / span;
+      from = to;
+    }
+  }
+  const byHour = Array.from({ length: 24 }, (_, h) => hours.reduce((n, day) => n + day[h]!, 0));
+  const byDay = hours.map((day) => day.reduce((n, secs) => n + secs, 0));
+  if (!byDay.some((secs) => secs > 0)) return { hours, peak: null };
+  // Three hours running, round midnight too.
+  const window = (h: number) => byHour[h]! + byHour[(h + 1) % 24]! + byHour[(h + 2) % 24]!;
+  let hour = 0;
+  for (let h = 1; h < 24; h++) if (window(h) > window(hour)) hour = h;
+  return { hours, peak: { hour, weekday: byDay.indexOf(Math.max(...byDay)) } };
+}
+
 /** The years the log covers, through this one, newest first. */
 export function logYears(days: Day[]): number[] {
   const now = new Date().getFullYear();
