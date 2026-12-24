@@ -14,6 +14,7 @@ mod html;
 pub mod kosync;
 mod opds;
 mod routes;
+pub mod stats;
 mod util;
 
 use std::io::Read;
@@ -49,6 +50,9 @@ pub trait Source: Send + Sync + 'static {
     fn current(&self) -> Option<Arc<dyn Served>>;
     /// A reader synced a position (see kosync). `user` is its sync user name.
     fn position_synced(&self, _user: &str, _position: &kosync::Position) {}
+    /// KOReader uploaded its reading statistics (see stats): `file` is the
+    /// server's copy of the database, to read and leave as it is.
+    fn statistics_received(&self, _user: &str, _file: &Path) {}
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +64,8 @@ pub struct Config {
     pub cache_dir: PathBuf,
     /// KOReader progress sync's database (see kosync); None turns sync off.
     pub sync_db: Option<PathBuf>,
+    /// Where KOReader's uploaded statistics are kept (see stats); None turns that off.
+    pub stats_dir: Option<PathBuf>,
 }
 
 /// A request, as the routes see it.
@@ -160,7 +166,7 @@ impl Server {
             ),
             None => None,
         };
-        let sync = Arc::new(sync);
+        let sync = Arc::new(Stores { sync, stats: config.stats_dir.as_deref().map(stats::StatsStore::new) });
         let http = Arc::new(http);
         let stopping = Arc::new(AtomicBool::new(false));
         let config = Arc::new(config);
@@ -171,7 +177,7 @@ impl Server {
                 std::thread::spawn(move || {
                     while !stopping.load(Ordering::Relaxed) {
                         let Ok(request) = http.recv() else { break };
-                        respond(request, &config, source.as_ref(), sync.as_ref().as_ref());
+                        respond(request, &config, source.as_ref(), &sync);
                     }
                 })
             })
@@ -213,7 +219,14 @@ impl Drop for Server {
     }
 }
 
-fn respond(mut request: tiny_http::Request, config: &Config, source: &dyn Source, sync: Option<&kosync::SyncStore>) {
+/// What readers write to: the only parts of the server that take writes.
+struct Stores {
+    sync: Option<kosync::SyncStore>,
+    stats: Option<stats::StatsStore>,
+}
+
+fn respond(mut request: tiny_http::Request, config: &Config, source: &dyn Source, stores: &Stores) {
+    let sync = stores.sync.as_ref();
     let header = |name: &'static str| {
         request.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_owned())
     };
@@ -235,6 +248,22 @@ fn respond(mut request: tiny_http::Request, config: &Config, source: &dyn Source
         let (reply, synced) = kosync::handle_noting(&req, sync, config.password.as_deref());
         if let Some(s) = synced {
             source.position_synced(&s.user, &s.position);
+        }
+        reply
+    } else if stats::is_dav_path(&path) {
+        // KOReader's statistics sync: a WebDAV folder holding its one file.
+        let (authorization, if_match) = (header("Authorization"), header("If-Match"));
+        let method = request.method().as_str().to_owned();
+        let mut req = stats::DavRequest {
+            method: &method,
+            path: &path,
+            authorization: authorization.as_deref(),
+            if_match: if_match.as_deref(),
+            body: request.as_reader(),
+        };
+        let (reply, received) = stats::handle(&mut req, stores.stats.as_ref(), config.password.as_deref());
+        if let Some(r) = received {
+            source.statistics_received(&r.user, &r.file);
         }
         reply
     } else if !matches!(request.method(), tiny_http::Method::Get | tiny_http::Method::Head) {

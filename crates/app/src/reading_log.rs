@@ -68,7 +68,7 @@ fn import_file(app: &AppHandle, file: &Path, device: Option<&Scan>) -> Result<Lo
     } else {
         (Source::KoReader, koreader::read(file))
     };
-    let books = books.map_err(|e| e.to_string())?;
+    let books = readlog::without_unset_clock(books.map_err(|e| e.to_string())?);
     let mut log = ReadingLog::open(&log_path(app)?).map_err(|e| e.to_string())?;
     let name = device.map(|s| s.device.name.as_str());
     let report = log.import(source, name, &books).map_err(|e| e.to_string())?;
@@ -89,6 +89,20 @@ pub fn device_connected(app: &AppHandle, scan: &Scan) {
         if let Err(e) = import_file(app, &file, Some(scan)) {
             eprintln!("reading {} on {}: {e}", file.display(), scan.device.name);
         }
+    }
+}
+
+/// Where the library server keeps the statistics KOReader uploads over Wi-Fi
+/// (`magnitide_server::stats`): the app's, beside the log.
+pub fn uploads_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("koreader-statistics"))
+}
+
+/// KOReader just uploaded its statistics to the library server: take them
+/// in, as from a file picked by hand. Blocking (on the server's thread).
+pub fn statistics_received(app: &AppHandle, file: &Path) {
+    if let Err(e) = import_file(app, file, None) {
+        eprintln!("reading the statistics KOReader sent ({}): {e}", file.display());
     }
 }
 

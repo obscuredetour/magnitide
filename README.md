@@ -28,7 +28,8 @@ _**This wouldn't exist without [calibre](https://github.com/kovidgoyal/calibre) 
   keep their covers.
 - **On your network.** An optional library server with an OPDS catalogue for reading apps, a simple page for
   e-reader browsers, and KOReader progress sync: positions synced from a book sent to a device or downloaded
-  from the server show in the library as how far you are. It can keep serving with the window closed, from an
+  from the server show in the library as how far you are, and KOReader's reading statistics sync to it over
+  Wi-Fi for the reading log. It can keep serving with the window closed, from an
   icon in the menu bar or system tray, and Magnitide can start at login, so an always-on computer serves the
   library without its window open.
 - **Magnitide plugins.** Small, sandboxed WebAssembly components (`.mgp` files, added in Settings → Plugins) that

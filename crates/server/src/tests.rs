@@ -247,7 +247,13 @@ fn downloads_and_synced_positions_reach_the_library() {
     assert_ne!(told[0].2, told[1].2, "the converted copy has a fingerprint of its own");
 
     // A synced position is passed on with its user name, once it's saved.
-    let config = Config { port: 0, password: None, cache_dir: cache, sync_db: Some(dir.path().join("sync.sqlite")) };
+    let config = Config {
+        port: 0,
+        password: None,
+        cache_dir: cache,
+        sync_db: Some(dir.path().join("sync.sqlite")),
+        stats_dir: None,
+    };
     let server = Server::start(config, source.clone()).unwrap();
     let port = server.port();
     let key: String = Md5::digest(b"x").iter().map(|b| format!("{b:02x}")).collect();
@@ -364,6 +370,7 @@ fn over_a_socket() {
         password: Some("pw".into()),
         cache_dir: dir.path().join("cache"),
         sync_db: Some(dir.path().join("sync.sqlite")),
+        stats_dir: Some(dir.path().join("stats")),
     };
     let server = Server::start(config, source).unwrap();
     let port = server.port();
@@ -381,12 +388,28 @@ fn over_a_socket() {
 
     let file = http(port, "GET /download/2/PDF HTTP/1.0\r\nAuthorization: Basic OnB3\r\n\r\n");
     assert!(file.contains("Content-Type: application/pdf") && file.ends_with("%PDF"), "{file}");
+
+    // KOReader's statistics folder takes its one file, with the password ("jamie:pw").
+    let denied = http(port, "PROPFIND /dav/ HTTP/1.0\r\nDepth: 1\r\nContent-Length: 0\r\n\r\n");
+    assert!(denied.contains(" 401 "), "{denied}");
+    let auth = "Authorization: Basic amFtaWU6cHc=\r\n";
+    let empty = http(port, &format!("PROPFIND /dav/ HTTP/1.0\r\n{auth}Depth: 1\r\nContent-Length: 0\r\n\r\n"));
+    assert!(empty.contains(" 207 ") && empty.contains("<D:href>/dav/</D:href>"), "{empty}");
+    let none = http(port, &format!("GET /dav/statistics.sqlite3 HTTP/1.0\r\n{auth}\r\n"));
+    assert!(none.contains(" 404 "), "{none}");
+    let db = "SQLite format 3\0 and the rest";
+    let put =
+        http(port, &format!("PUT /dav/statistics.sqlite3 HTTP/1.0\r\n{auth}Content-Length: {}\r\n\r\n{db}", db.len()));
+    assert!(put.contains(" 201 ") && put.contains("ETag: \""), "{put}");
+    let got = http(port, &format!("GET /dav/statistics.sqlite3 HTTP/1.0\r\n{auth}\r\n"));
+    assert!(got.contains(" 200 ") && got.contains("ETag: \"") && got.ends_with(db), "{got}");
+    assert_eq!(std::fs::read(dir.path().join("stats/jamie/statistics.sqlite3")).unwrap(), db.as_bytes());
     server.stop();
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "stopped");
 
     // The port is free straight away, so the app can restart on it.
     let (_dir2, source) = fixture();
-    let again = Config { port, password: None, cache_dir: dir.path().join("cache"), sync_db: None };
+    let again = Config { port, password: None, cache_dir: dir.path().join("cache"), sync_db: None, stats_dir: None };
     Server::start(again, source).expect("restarts on the same port").stop();
 }
 
@@ -395,8 +418,13 @@ fn sync_over_a_socket() {
     use md5::{Digest, Md5};
     let (dir, source) = fixture();
     let db = dir.path().join("sync.sqlite");
-    let config =
-        Config { port: 0, password: Some("pw".into()), cache_dir: dir.path().join("cache"), sync_db: Some(db.clone()) };
+    let config = Config {
+        port: 0,
+        password: Some("pw".into()),
+        cache_dir: dir.path().join("cache"),
+        sync_db: Some(db.clone()),
+        stats_dir: None,
+    };
     let server = Server::start(config, source).unwrap();
     let port = server.port();
     let key: String = Md5::digest(b"pw").iter().map(|b| format!("{b:02x}")).collect();

@@ -244,6 +244,16 @@ export function ServerSettings() {
                             downloaded from here shows in the library as how far you are.
                           </dd>
                         </div>
+                        <div>
+                          <dt class="font-medium">KOReader reading statistics</dt>
+                          <dd class={help}>
+                            Tools › Cloud storage, add a WebDAV server at{' '}
+                            <span class="font-mono break-all select-all">{url()}dav</span> with any user name and{' '}
+                            {s().hasPassword ? 'the password above' : 'any password'}. Then Tools › Reading statistics ›
+                            Settings › Cloud sync, choose it and its folder, and Sync now. What KOReader recorded shows
+                            on the Reading page, each time it syncs.
+                          </dd>
+                        </div>
                       </dl>
                     </div>
                   </div>
