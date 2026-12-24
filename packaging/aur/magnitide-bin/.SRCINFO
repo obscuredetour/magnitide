@@ -1,6 +1,6 @@
 pkgbase = magnitide-bin
 	pkgdesc = A fast, modern ebook library manager that starts from the calibre library you already have
-	pkgver = 0.11.0
+	pkgver = 0.12.0
 	pkgrel = 1
 	url = https://magnitide.com
 	arch = x86_64
@@ -20,7 +20,7 @@ pkgbase = magnitide-bin
 	provides = magnitide
 	conflicts = magnitide
 	options = !debug
-	source = https://github.com/obscuredetour/magnitide/releases/download/v0.11.0/Magnitide_0.11.0_amd64.deb
-	sha256sums = 1b8b71f1648b5850faabcea59752aa2708411d1d6f6653ae614a9f59ae944ea2
+	source = https://github.com/obscuredetour/magnitide/releases/download/v0.12.0/Magnitide_0.12.0_amd64.deb
+	sha256sums = f6faea225343fde66dc09bfef4f6595a0c5ee9c47f45866773bd2af77944fa6f
 
 pkgname = magnitide-bin
