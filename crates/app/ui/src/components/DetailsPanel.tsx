@@ -5,7 +5,7 @@ import Pencil from 'lucide-solid/icons/pencil';
 
 import { api, type BookDetails, type CustomDetail, errorMessage, fileManagerName, type MatchedBy } from '../api';
 import { openEditor } from '../editor';
-import { DETAILS_WIDTH, detailsWidth, readingPageShown, setDetailsWidth, setPage } from '../view';
+import { DETAILS_WIDTH, detailsWidth, setDetailsWidth } from '../view';
 import { editRevision, library, openBook, search, setSelectedId } from '../library';
 import { byComicOrder, COMIC_GROUP, COMIC_KEY, customFields, formatCustom, isComicFormat } from '../fields';
 import { readComic } from '../viewer';
@@ -14,7 +14,7 @@ import { languageName } from '../languages';
 import { toast } from '../toast';
 import { devices, onDevice } from '../devices';
 import { percent, progressOf, readingOf, readingWhere } from '../reading';
-import { logTotals, totalsLine } from '../readingLog';
+import { BookReading } from './BookReading';
 import { addFromDevice, removeFormat, removeFromDevice, sendToDevice } from '../transfer';
 import { writeBookFiles } from '../writeback';
 import { ConvertMenu } from './ConvertMenu';
@@ -497,22 +497,8 @@ function Details(props: { book: BookDetails }) {
                 </p>
               )}
             </Show>
-            {/* How long it's been read for, from the reading log. */}
-            <Show when={logTotals().get(b().id)}>
-              {(t) => (
-                <p class="text-xs text-muted">
-                  <Show when={readingPageShown()} fallback={totalsLine(t())}>
-                    <button
-                      class="cursor-pointer hover:text-link hover:underline"
-                      title="Show the Reading page"
-                      onClick={() => setPage('reading')}
-                    >
-                      {totalsLine(t())}
-                    </button>
-                  </Show>
-                </p>
-              )}
-            </Show>
+            {/* How long it's been read for and when, from the reading log. */}
+            <BookReading id={b().id} labelClass={sectionLabel} />
             <Show when={onDevices().length}>
               <div class="space-y-1 text-xs">
                 <For each={onDevices()}>

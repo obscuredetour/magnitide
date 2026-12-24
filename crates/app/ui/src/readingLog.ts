@@ -276,6 +276,51 @@ export function totalsLine(t: BookTotals): string {
   return `${duration(t.secs)} read over ${plural(t.days, 'day', 'days')}`;
 }
 
+/** A library book's reading: the days it was read on (oldest first), its time, and about how long is left. */
+export type BookReading = {
+  days: { day: string; secs: number }[];
+  /** The first and last of those days. */
+  first: string;
+  last: string;
+  secs: number;
+  longest: number;
+  left: number | null;
+};
+
+/**
+ * What the log holds of a library book, whichever readers it was read on;
+ * null when it holds nothing. `synced` is how far through it is, where
+ * that's known from elsewhere (a position synced through the library server).
+ */
+export function bookReading(
+  days: Day[],
+  readings: LoggedReading[],
+  bookId: number,
+  synced: number | null,
+): BookReading | null {
+  const on = new Map<string, number>();
+  for (const d of days) {
+    for (const e of d.entries) {
+      if (e.book.bookId === bookId) on.set(d.day, (on.get(d.day) ?? 0) + e.secs);
+    }
+  }
+  if (!on.size) return null;
+  const read = [...on].map(([day, secs]) => ({ day, secs })).sort((a, b) => (a.day < b.day ? -1 : 1));
+  const secs = read.reduce((n, d) => n + d.secs, 0);
+  // The reader it was last read on says how far and how long is left.
+  const latest = readings.filter((r) => r.book.bookId === bookId).sort((a, b) => b.lastAt - a.lastAt)[0];
+  const progress = (latest?.book.percent != null ? latest.book.percent / 100 : null) ?? latest?.endProgress ?? synced;
+  const left = progress != null && progress >= 1 ? null : (latest?.book.leftSecs ?? timeLeft(secs, progress));
+  return {
+    days: read,
+    first: read[0]?.day ?? '',
+    last: read[read.length - 1]?.day ?? '',
+    secs,
+    longest: Math.max(...read.map((d) => d.secs)),
+    left,
+  };
+}
+
 /** Pick KOReader's statistics file, Kobalt's database or Kobo's and take it into the log. */
 export async function importStatisticsFile(): Promise<void> {
   const path = await api.chooseStatisticsFile();
