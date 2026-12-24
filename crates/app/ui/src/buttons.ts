@@ -30,6 +30,10 @@ export const sidebarRow =
 export const statusButton =
   'flex h-5 min-w-0 cursor-default items-center gap-1.5 rounded-control px-1.5 text-[12.5px] hover:bg-hover hover:text-fg aria-expanded:bg-hover aria-expanded:text-fg';
 
+/** An icon button in the status bar: the theme, settings. */
+export const statusIcon =
+  'grid h-5 w-6 cursor-default place-items-center rounded-control hover:bg-hover hover:text-fg aria-expanded:bg-hover aria-expanded:text-fg';
+
 /** A menu that opens upward, for buttons along the window's bottom. */
 export const menuAbove = 'top-auto! bottom-full mb-1.5';
 

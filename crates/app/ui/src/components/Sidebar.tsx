@@ -16,6 +16,8 @@ import { Browse } from './Browse';
 import { DeviceMenu } from './DeviceMenu';
 import { LibraryMenu } from './LibraryMenu';
 import { PageSwitcher, SidebarToggle } from './PageSwitch';
+import { PluginsSection } from './PluginMenus';
+import type { SettingsSection } from './settings/Settings';
 import { Icon } from './Icon';
 import { ContextMenu, MenuItem, MenuSeparator } from './Menu';
 
@@ -46,10 +48,10 @@ function NameField(props: { value?: string; onDone(name: string | null): void })
 /**
  * The sidebar, down the window's whole side: the pages (the library's books,
  * Reading) at its top, the library's shelves or what its books share, the
- * connected devices, and at its foot the library itself, to switch. Drop
+ * plugins' actions, the connected devices, and at its foot the library itself, to switch. Drop
  * books on a shelf to add them.
  */
-export function Sidebar() {
+export function Sidebar(props: { onOpenSettings(section?: SettingsSection): void }) {
   const [creating, setCreating] = createSignal(false);
   const [renaming, setRenaming] = createSignal<number | null>(null);
   const [menu, setMenu] = createSignal<{ x: number; y: number; shelf: Shelf } | null>(null);
@@ -221,6 +223,7 @@ export function Sidebar() {
 
       {/* Outside the scrolling part, so their menus aren't clipped by it. */}
       <div class="flex-none px-2 pb-2">
+        <PluginsSection onManage={() => props.onOpenSettings('plugins')} />
         <DeviceMenu where="sidebar" />
       </div>
       <div class="flex-none border-t border-line p-2">

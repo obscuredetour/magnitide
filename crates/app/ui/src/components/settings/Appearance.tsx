@@ -6,11 +6,9 @@ import {
   setReadingPageShown,
   setSeriesBadges,
   setStartPage,
-  setToolbarLayout,
   setViewMode,
   seriesBadges,
   startPage,
-  toolbarLayout,
   viewMode,
 } from '../../view';
 import { resetZoom, tryZoom, ZOOM_STEPS, zoom, zoomLabel } from '../../zoom';
@@ -69,20 +67,9 @@ export function Appearance() {
 
       <Group title="Window">
         <InterfaceSize />
-        <Row label="Toolbar" description="Two rows, or everything in one to leave more room for books.">
-          <Segmented
-            label="Toolbar"
-            value={toolbarLayout()}
-            options={[
-              ['two-rows', 'Two Rows'],
-              ['one-row', 'One Row'],
-            ]}
-            onChange={setToolbarLayout}
-          />
-        </Row>
         <Row
           label="Reading page"
-          description={`When you read and for how long, as your e-readers recorded it: Reading in the toolbar, or ${keys('mod+3')}.`}
+          description={`When you read and for how long, as your e-readers recorded it: at the sidebar's top, or ${keys('mod+3')}.`}
         >
           <Toggle label="Reading page" checked={readingPageShown()} onChange={setReadingPageShown} />
         </Row>

@@ -259,11 +259,11 @@ export function App() {
 
   return (
     <>
-      <TopBar searchRef={(el) => (searchInput = el)} onLeaveSearch={leaveSearch} onOpenSettings={openSettings} />
+      <TopBar searchRef={(el) => (searchInput = el)} onLeaveSearch={leaveSearch} />
       <Switch>
         <Match when={status().kind === 'ready'}>
           <Show when={sidebarOpen()}>
-            <Sidebar />
+            <Sidebar onOpenSettings={openSettings} />
           </Show>
           <main class="fixed top-(--topbar-h) right-0 bottom-(--statusbar-h) left-(--side-w) flex flex-col">
             <UpdateBanner />
@@ -313,7 +313,7 @@ export function App() {
               </Show>
             </div>
           </main>
-          <StatusBar />
+          <StatusBar onOpenSettings={() => openSettings()} />
         </Match>
         <Match when={noLibrary()}>{(s) => <EmptyState message={s().message} />}</Match>
       </Switch>

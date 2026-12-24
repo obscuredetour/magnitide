@@ -3,11 +3,15 @@ import Check from 'lucide-solid/icons/check';
 import CircleAlert from 'lucide-solid/icons/circle-alert';
 import Clock from 'lucide-solid/icons/clock';
 import LoaderCircle from 'lucide-solid/icons/loader-circle';
+import Settings from 'lucide-solid/icons/settings';
 
 import { shownItems } from '../devices';
 import { clearJobs, type Job, jobs, markJobsSeen, runningJob, unseenFailures } from '../jobs';
 import { library } from '../library';
+import { statusIcon } from '../buttons';
+import { keys } from '../keys';
 import { sidebarShown } from '../shell';
+import { ThemeMenu } from './ThemeMenu';
 import { DeviceMenu } from './DeviceMenu';
 import { Icon } from './Icon';
 import { LibraryMenu } from './LibraryMenu';
@@ -16,8 +20,11 @@ import { Menu, MenuItem, MenuLabel, MenuSeparator } from './Menu';
 /** Detail lines shown per job; the rest are counted. */
 const DETAIL_LINES = 20;
 
-/** The bar along the bottom: how many books are shown, what's running, and this session's activity. */
-export function StatusBar() {
+/**
+ * The bar along the bottom: how many books are shown, what's running, this
+ * session's activity, and the app's own controls (theme, settings).
+ */
+export function StatusBar(props: { onOpenSettings(): void }) {
   const count = () => {
     const total = library()?.bookCount ?? 0;
     const shown = shownItems().length;
@@ -48,6 +55,18 @@ export function StatusBar() {
           )}
         </Show>
         <ActivityMenu />
+        {/* The app's own, which aren't any page's: how it looks, and its settings. */}
+        <div class="flex items-center">
+          <ThemeMenu />
+          <button
+            class={statusIcon}
+            title={`Settings (${keys('mod+,')})`}
+            aria-label="Settings"
+            onClick={() => props.onOpenSettings()}
+          >
+            <Icon of={Settings} />
+          </button>
+        </div>
       </div>
     </footer>
   );

@@ -1,4 +1,4 @@
-import { createEffect, createResource, createSignal, For, Match, Show, Switch } from 'solid-js';
+import { createEffect, createResource, createSignal, For, Match, onCleanup, Show, Switch } from 'solid-js';
 import SquareLibrary from 'lucide-solid/icons/square-library';
 import X from 'lucide-solid/icons/x';
 import Pencil from 'lucide-solid/icons/pencil';
@@ -30,6 +30,26 @@ type Props = {
   id: number;
   onClose(): void;
 };
+
+/**
+ * Tells the toolbar where the panel starts (--details-w, styles.css), so the
+ * books' controls stop there and don't sit over the panel as if they were
+ * its own. Only while it stands beside the books: over them, in a narrow
+ * window, the toolbar keeps the window's width.
+ */
+function besideToolbar(el: HTMLElement) {
+  const root = document.documentElement;
+  const over = matchMedia('(max-width: 760px)');
+  const set = () => root.style.setProperty('--details-w', over.matches ? '0px' : `${el.offsetWidth}px`);
+  const sized = new ResizeObserver(set);
+  sized.observe(el);
+  over.addEventListener('change', set);
+  onCleanup(() => {
+    sized.disconnect();
+    over.removeEventListener('change', set);
+    root.style.removeProperty('--details-w');
+  });
+}
 
 const searchFor = (field: string, value: string) => search(`${field}:"${value}"`);
 
@@ -82,7 +102,10 @@ export function DetailsPanel(props: Props) {
 
   return (
     <aside
-      ref={(el) => widthFlags(el, { wide: 416 })}
+      ref={(el) => {
+        widthFlags(el, { wide: 416 });
+        besideToolbar(el);
+      }}
       class="group/details relative isolate flex-none animate-slide-in border-l border-line select-text max-[760px]:absolute max-[760px]:inset-y-0 max-[760px]:right-0 max-[760px]:w-[min(28rem,100%-2rem)]! max-[760px]:max-w-full! max-[760px]:shadow-lift"
       // The list keeps at least 320px beside it.
       style={{
@@ -94,16 +117,24 @@ export function DetailsPanel(props: Props) {
       }}
       aria-label="Book details"
     >
-      {/* Its colour, which runs up behind the toolbar (see-through, TopBar.tsx)
-          to the window's top, so the toolbar sits over the panel and the
-          panel's edge isn't a second line under it. */}
+      {/* Its colour, which runs up to the window's top: the panel is a column
+          of the window, as the sidebar is, and the toolbar stops at its edge
+          (besideToolbar). Not while it lies over the books in a narrow
+          window; there it starts under the toolbar. */}
       <div
-        class="pointer-events-none absolute -top-(--topbar-h) right-0 bottom-0 -left-px -z-1 border-l border-line cover-blend"
+        class="pointer-events-none absolute -top-(--topbar-h) right-0 bottom-0 -left-px -z-1 border-l border-line cover-blend max-[760px]:top-0"
+        aria-hidden="true"
+      />
+      {/* That top strip is title bar: it drags the window. */}
+      <div
+        class="absolute inset-x-0 -top-(--topbar-h) h-(--topbar-h) max-[760px]:hidden"
+        data-tauri-drag-region
         aria-hidden="true"
       />
       <ResizeHandle />
       <div class="h-full overflow-y-auto" ref={scroller}>
-        <div class="absolute top-2.5 right-2.5 z-1 flex flex-col items-center gap-1.5">
+        {/* The panel's own buttons, in its top strip (down its corner while it lies over the books). */}
+        <div class="absolute -top-(--topbar-h) right-2.5 z-1 flex h-(--topbar-h) flex-row-reverse items-center gap-1.5 max-[760px]:top-2.5 max-[760px]:h-auto max-[760px]:flex-col">
           <button
             class={`grid size-7 place-items-center rounded-full ${glass}`}
             title="Close (Esc)"

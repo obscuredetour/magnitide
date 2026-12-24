@@ -89,14 +89,14 @@
   body {
     @apply h-full overflow-hidden font-sans text-[13px]/[1.4] text-fg antialiased select-none;
   }
-  /* Window chrome: the toolbar along the top (one row or two, view.ts) and
-     the status bar along the bottom; everything else sits between them.
+  /* Window chrome: the toolbar along the top and the status bar along the
+     bottom; the page sits between them, and the sidebar beside all three.
      Windows and Linux draw a title bar above the page; on macOS the window's
-     is an overlay, so the traffic lights sit in the toolbar's first row. */
+     is an overlay, so the traffic lights sit in the sidebar's top (or the
+     toolbar's start without it). */
   :root {
     --toolbar-row: 44px;
-    --toolbar-row-2: 40px;
-    --topbar-h: calc(var(--toolbar-row) + var(--toolbar-row-2));
+    --topbar-h: var(--toolbar-row);
     --statusbar-h: 26px;
     /* Room at the first row's start for the traffic lights. */
     --lights-w: 0px;
@@ -107,8 +107,10 @@
   :root[data-sidebar] {
     --side-w: 13rem;
   }
-  :root[data-toolbar='one-row'] {
-    --topbar-h: var(--toolbar-row);
+  /* The details panel's width while it stands beside the books: the toolbar
+     stops there (DetailsPanel.tsx sets it). */
+  :root {
+    --details-w: 0px;
   }
   /* The traffic lights are drawn at a fixed size and place
      (window.rs, by macOS version: centred in 44px), so the row

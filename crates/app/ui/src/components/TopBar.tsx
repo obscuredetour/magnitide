@@ -7,13 +7,11 @@ import ChevronRight from 'lucide-solid/icons/chevron-right';
 import LayoutGrid from 'lucide-solid/icons/layout-grid';
 import List from 'lucide-solid/icons/list';
 import Search from 'lucide-solid/icons/search';
-import Settings from 'lucide-solid/icons/settings';
 import X from 'lucide-solid/icons/x';
 
 import type { SortKey } from '../api';
-import type { SettingsSection } from './settings/Settings';
 import { query, queryError, search, setSort, sort, sortDir, status } from '../library';
-import { page, setViewMode, toolbarLayout, viewMode } from '../view';
+import { page, setViewMode, viewMode } from '../view';
 import { importStatisticsFile, logDays, logYear, logYears, setLogYear } from '../readingLog';
 import { toolbarButton } from '../buttons';
 import { sidebarShown } from '../shell';
@@ -21,8 +19,6 @@ import { CoverSizeSlider } from './CoverSizeSlider';
 import { LibraryMenu } from './LibraryMenu';
 import { PageSwitcher, SidebarToggle } from './PageSwitch';
 import { Select } from './Select';
-import { ThemeMenu } from './ThemeMenu';
-import { PluginsMenu } from './PluginMenus';
 import { Icon } from './Icon';
 import { keys } from '../keys';
 
@@ -158,18 +154,22 @@ function SearchField(props: Pick<Props, 'searchRef' | 'onLeaveSearch'>) {
   );
 }
 
-/** How books show: cover size (covers only, and only where there's room), covers or list, and their order. */
-function ViewControls(props: { slider: string }) {
+/**
+ * How books show: cover size (covers only), covers or list, and their order.
+ * As the toolbar narrows the size goes first, then what they're ordered by
+ * (the list's headings sort too, and the direction stays).
+ */
+function ViewControls() {
   return (
-    <div class="flex items-center gap-3 justify-self-end">
+    <div class="flex flex-none items-center gap-3">
       <Show when={viewMode() === 'grid'}>
-        <div class={props.slider}>
+        <div class="@max-[860px]:hidden">
           <CoverSizeSlider />
         </div>
       </Show>
       <ViewSwitcher />
       <div class="flex items-center gap-1">
-        <label>
+        <label class="@max-[440px]:hidden">
           <span class="sr-only">Sort by</span>
           <Select class="h-[30px] pl-2.5" value={sort()} onChange={(e) => setSort(e.currentTarget.value as SortKey)}>
             {SORT_OPTIONS.map(([key, label]) => (
@@ -186,24 +186,6 @@ function ViewControls(props: { slider: string }) {
           <Icon of={sortDir() === 'asc' ? ArrowUpNarrowWide : ArrowDownWideNarrow} />
         </button>
       </div>
-    </div>
-  );
-}
-
-/** The app's own controls: plugin menus, theme, settings. */
-function AppControls(props: Pick<Props, 'onOpenSettings'>) {
-  return (
-    <div class="flex flex-none items-center gap-1">
-      <PluginsMenu onManage={() => props.onOpenSettings('plugins')} />
-      <ThemeMenu />
-      <button
-        class="grid size-8 place-items-center rounded-control text-muted hover:bg-hover hover:text-fg"
-        title={`Settings (${keys('mod+,')})`}
-        aria-label="Settings"
-        onClick={() => props.onOpenSettings()}
-      >
-        <Icon of={Settings} size={16} />
-      </button>
     </div>
   );
 }
@@ -267,15 +249,13 @@ type Props = {
   searchRef?: (el: HTMLInputElement) => void;
   /** Leave the search box (Esc on empty, Enter, ↓). */
   onLeaveSearch(): void;
-  /** Opens Settings, at `section` if given. */
-  onOpenSettings(section?: SettingsSection): void;
 };
 
 /**
- * The toolbar, beside the sidebar: the controls of the page that's showing
- * (the books' search, how they show and their order; the Reading page's year
- * and importing), then the app's own. In one row, or in two (Settings ›
- * Appearance), where how books show drops to a row of its own. Its empty
+ * The toolbar, above the page: the controls of the page that's showing (the
+ * books' search, how they show and their order; the Reading page's year and
+ * importing) and nothing else. Which page, the library, devices and plugins
+ * are the sidebar's; the app's own controls the status bar's. Its empty
  * space drags the window (data-tauri-drag-region, on each element that's
  * empty space, since it doesn't pass to children).
  */
@@ -300,57 +280,32 @@ export function TopBar(props: Props) {
       </div>
     </Show>
   );
-  /** The page's main control, at the page's own left edge: it's the page's, not the window's. */
-  const Middle = () => (
-    <div class="flex min-w-40 flex-1" data-tauri-drag-region>
-      <Show when={ready()}>
-        <Show when={!onReading()} fallback={<YearSwitcher />}>
-          <SearchField searchRef={props.searchRef} onLeaveSearch={props.onLeaveSearch} />
-        </Show>
-      </Show>
-    </div>
-  );
-  /** The rest of the page's controls. */
-  const Rest = (rest: { slider: string }) => (
-    <Show when={ready()}>
-      <Show when={!onReading()} fallback={<ImportReading />}>
-        <ViewControls slider={rest.slider} />
-      </Show>
-    </Show>
-  );
-  const row = 'flex items-center gap-4 pr-2 pl-4';
 
   return (
     <header
       ref={bar}
-      // No line under it: it's the top of the page beside the sidebar, whose
-      // edge is the only divider (a line here stopped dead at that edge).
-      // Nor a fill of its own: nothing scrolls beneath it (the page starts
-      // below), and the details panel's colour runs up behind it.
-      class="fixed top-0 right-0 left-(--side-w) z-10 flex h-(--topbar-h) flex-col"
+      // Over the page only: it starts beside the sidebar and stops at the
+      // details panel (--details-w, DetailsPanel.tsx), so each control is
+      // above what it changes. Its controls give way by its own width
+      // (@container), which those two set. No line under it (the sidebar's
+      // edge is the divider; a line here stopped dead at that edge) and no
+      // fill: nothing scrolls beneath it, the page starts below.
+      class="@container fixed top-0 right-(--details-w) left-(--side-w) z-10 flex h-(--topbar-h) items-center gap-4 pr-3 pl-4"
       data-tauri-drag-region
     >
-      <Show
-        when={toolbarLayout() === 'two-rows'}
-        fallback={
-          <div class={`h-(--toolbar-row) ${row}`} data-tauri-drag-region>
-            <Lead />
-            <Middle />
-            <div class="flex flex-none items-center gap-3" data-tauri-drag-region>
-              <Rest slider="max-[1080px]:hidden" />
-              <AppControls onOpenSettings={props.onOpenSettings} />
-            </div>
-          </div>
-        }
-      >
-        <div class={`h-(--toolbar-row) ${row}`} data-tauri-drag-region>
-          <Lead />
-          <Middle />
-          <AppControls onOpenSettings={props.onOpenSettings} />
-        </div>
-        <div class={`h-(--toolbar-row-2) justify-end pb-1.5 ${row}`} data-tauri-drag-region>
-          <Rest slider="max-[720px]:hidden" />
-        </div>
+      <Lead />
+      {/* The page's main control, at the page's own left edge. */}
+      <div class="flex min-w-24 flex-1" data-tauri-drag-region>
+        <Show when={ready()}>
+          <Show when={!onReading()} fallback={<YearSwitcher />}>
+            <SearchField searchRef={props.searchRef} onLeaveSearch={props.onLeaveSearch} />
+          </Show>
+        </Show>
+      </div>
+      <Show when={ready()}>
+        <Show when={!onReading()} fallback={<ImportReading />}>
+          <ViewControls />
+        </Show>
       </Show>
     </header>
   );
