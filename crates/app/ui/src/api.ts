@@ -88,6 +88,7 @@ import type { LoggedBook } from './bindings/LoggedBook';
 import type { LogImport } from './bindings/LogImport';
 import type { ReadingLogData } from './bindings/ReadingLogData';
 import type { Session as ReadingSession } from './bindings/Session';
+import type { BookList } from './bindings/BookList';
 import type { BookRow } from './bindings/BookRow';
 import type { AuthorSort } from './bindings/AuthorSort';
 import type { BookEdit } from './bindings/BookEdit';
@@ -197,6 +198,7 @@ export type {
   SourceRecord,
   SourceStatus,
   EditOutcome,
+  BookList,
   BookRow,
   FileMetadataStatus,
   CacheInfo,
@@ -224,11 +226,25 @@ export const api = {
   createLibrary: (path: string) => invoke<void>('create_library', { path }),
   /** What kind of library `path` is; null if it isn't one. */
   libraryKindAt: (path: string) => invoke<LibraryKind | null>('library_kind_at', { path }),
+  /** The library folder given on the command line, opened at startup; null if none. */
+  startupLibrary: () => invoke<string | null>('startup_library'),
+
+  /** Whether MAGNITIDE_TIMING is set, so the UI times its own work too. */
+  timingEnabled: () => invoke<boolean>('timing_enabled'),
+  /** Print a UI timing on stderr, with the backend's. */
+  logTiming: (line: string) => invoke<void>('log_timing', { line }),
 
   /** Books matching `query` (calibre-style search subset), in `sort` order. */
   /** With `field` (a custom field's key), sorted by that instead of `sort`. */
   listBooks: (query: string, sort: SortKey, dir: SortDir, field: string | null) =>
     invoke<BookRow[]>('list_books', { query, sort, dir, field }),
+  /**
+   * The same search for the library view: the books' ids in order, with only
+   * the rows it hasn't been sent or that have changed since. `reset` says the
+   * view holds no rows (it has just started, or changed library).
+   */
+  listBookIds: (query: string, sort: SortKey, dir: SortDir, field: string | null, reset: boolean) =>
+    invoke<BookList>('list_book_ids', { query, sort, dir, field, reset }),
 
   /** The open library's custom fields, in order (calibre libraries' too). */
   customFields: () => invoke<CustomField[]>('custom_fields'),

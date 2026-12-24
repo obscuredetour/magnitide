@@ -15,11 +15,13 @@ mod reading;
 mod reading_log;
 mod server;
 mod themes;
+mod timing;
 mod updates;
 mod window;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use magnitide_catalog::Catalog;
 use serde::Serialize;
@@ -47,6 +49,9 @@ pub struct Loaded {
     pub native: Option<Arc<Mutex<magnitide_core::Library>>>,
     /// Where this library's cover thumbnails are cached (never inside the library).
     pub thumb_dir: PathBuf,
+    /// Each book's list row, hashed, to tell which rows the view needs sent
+    /// again (commands::list_book_ids). Filled on first use, per catalog.
+    pub row_hashes: OnceLock<HashMap<i64, u64>>,
 }
 
 impl Loaded {
@@ -59,6 +64,7 @@ impl Loaded {
             catalog,
             native: self.native.clone(),
             thumb_dir: self.thumb_dir.clone(),
+            row_hashes: OnceLock::new(),
         }
     }
 }
@@ -66,6 +72,8 @@ impl Loaded {
 #[derive(Default)]
 pub struct AppState {
     lib: RwLock<Option<Arc<Loaded>>>,
+    /// The rows the library view holds (see commands::SentRows).
+    sent: Mutex<commands::SentRows>,
     /// Connected e-readers, as last scanned (see devices.rs).
     devices: RwLock<Vec<Arc<magnitide_core::devices::Scan>>>,
     /// The library server, when it's on (see server.rs).
@@ -104,6 +112,8 @@ impl AppState {
 }
 
 fn main() {
+    timing::launched();
+
     // GTK names the window after the program (Wayland app_id, X11 WM_CLASS), and desktops find
     // its icon through the desktop entry of that name. The bundles ship "Magnitide.desktop",
     // after productName, so the window takes that name rather than the binary's "magnitide".
@@ -184,6 +194,10 @@ fn main() {
             commands::scan_drop,
             commands::import_calibre_into_library,
             commands::list_books,
+            commands::list_book_ids,
+            timing::timing_enabled,
+            timing::log_timing,
+            timing::startup_library,
             custom::custom_fields,
             custom::add_custom_field,
             custom::update_custom_field,
