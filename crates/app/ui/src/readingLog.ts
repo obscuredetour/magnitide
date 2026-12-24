@@ -1,0 +1,380 @@
+// The reading log: when books were read and for how long, as e-readers
+// recorded it (KOReader, Kobalt, Kobo's own software; see reading_log.rs). Rust hands
+// over every session; the totals here are worked out in the local time zone,
+// so a day is the reader's own day.
+
+import { createEffect, createMemo, createRoot, createSignal, on } from 'solid-js';
+
+import {
+  api,
+  errorMessage,
+  type LoggedBook,
+  onReadingLogChanged,
+  type ReadingLogData,
+  type ReadingSession,
+} from './api';
+import { editRevision, library } from './library';
+import { toast } from './toast';
+import { plural } from './writeback';
+
+const EMPTY: ReadingLogData = { books: [], sessions: [] };
+
+const [log, setLog] = createSignal<ReadingLogData>(EMPTY);
+export { log as readingLog };
+
+/** The year the Reading page shows. */
+export const [logYear, setLogYear] = createSignal(new Date().getFullYear());
+
+let seq = 0;
+
+export async function refreshReadingLog(): Promise<void> {
+  const mine = ++seq;
+  try {
+    const data = await api.readingLog();
+    if (mine === seq) setLog(data);
+  } catch (err) {
+    console.warn('reading log:', errorMessage(err));
+  }
+}
+
+/** Follow the log: fetched when the library changes (its books are matched to it), and as devices bring more. */
+export function watchReadingLog(): void {
+  void onReadingLogChanged(() => void refreshReadingLog());
+  createRoot(() => {
+    createEffect(on([library, editRevision], () => void refreshReadingLog()));
+  });
+}
+
+/** The local day a moment (seconds since the epoch) falls on, as "2026-12-23". */
+export function dayOf(secs: number): string {
+  const d = new Date(secs * 1000);
+  const two = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+}
+
+/** "6h 20m", "45m", "under a minute". */
+export function duration(secs: number): string {
+  const minutes = Math.round(secs / 60);
+  if (minutes < 1) return 'under a minute';
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  if (!h) return `${m}m`;
+  return m ? `${h}h ${m}m` : `${h}h`;
+}
+
+/** What the log says about one book. */
+export type BookTotals = { secs: number; days: number; sessions: number; lastAt: number };
+
+/** A book's reading on one day. */
+export type DayEntry = { book: LoggedBook; secs: number; pages: number; sessions: number };
+export type Day = { day: string; secs: number; entries: DayEntry[] };
+
+/** A book the log has, by its own name there (in the open library or not), and all its reading. */
+export type LoggedReading = {
+  book: LoggedBook;
+  secs: number;
+  /** When it was last read (seconds since the epoch), and on what. */
+  lastAt: number;
+  device: string | null;
+  /** 0–1 where its last session ended, from a reader that says. */
+  endProgress: number | null;
+};
+
+const derived = createRoot(() =>
+  createMemo(() => {
+    const { books, sessions } = log();
+    const byId = new Map(books.map((b) => [b.id, b]));
+    const totals = new Map<number, BookTotals & { on: Set<string> }>();
+    const days = new Map<string, Map<number, DayEntry>>();
+    const readings = new Map<number, LoggedReading>();
+    for (const s of sessions) {
+      const book = byId.get(s.document);
+      if (!book) continue;
+      // Sessions come oldest first, so the last one seen is the latest.
+      const r = readings.get(book.id) ?? { book, secs: 0, lastAt: 0, device: null, endProgress: null };
+      r.secs += s.activeSecs;
+      if (s.ended >= r.lastAt) {
+        r.lastAt = s.ended;
+        r.device = s.device;
+        r.endProgress = s.endProgress ?? r.endProgress;
+      }
+      readings.set(book.id, r);
+      // A sitting counts for the day it started on, past midnight too.
+      const day = dayOf(s.started);
+      if (book.bookId != null) {
+        const t = totals.get(book.bookId) ?? { secs: 0, days: 0, sessions: 0, lastAt: 0, on: new Set<string>() };
+        t.secs += s.activeSecs;
+        t.sessions += 1;
+        t.lastAt = Math.max(t.lastAt, s.ended);
+        t.on.add(day);
+        t.days = t.on.size;
+        totals.set(book.bookId, t);
+      }
+      const entries = days.get(day) ?? new Map<number, DayEntry>();
+      const e = entries.get(book.id) ?? { book, secs: 0, pages: 0, sessions: 0 };
+      e.secs += s.activeSecs;
+      e.pages += s.pages;
+      e.sessions += 1;
+      entries.set(book.id, e);
+      days.set(day, entries);
+    }
+    const list: Day[] = [...days]
+      .map(([day, entries]) => {
+        const sorted = [...entries.values()].sort((a, b) => b.secs - a.secs);
+        return { day, secs: sorted.reduce((n, e) => n + e.secs, 0), entries: sorted };
+      })
+      .sort((a, b) => (a.day < b.day ? 1 : -1));
+    return { totals: totals as Map<number, BookTotals>, days: list, readings: [...readings.values()] };
+  }),
+);
+
+/** Library book id → its reading in the log. */
+export const logTotals = () => derived().totals;
+/** Every day with reading, newest first. */
+export const logDays = () => derived().days;
+/** Every book the log has, with all its reading. */
+export const logReadings = () => derived().readings;
+
+/** The day `n` days after `day` (before it, if negative). */
+export function addDays(day: string, n: number): string {
+  const d = new Date(`${day}T12:00:00`);
+  d.setDate(d.getDate() + n);
+  return dayOf(d.getTime() / 1000);
+}
+
+export const today = () => dayOf(Date.now() / 1000);
+
+/**
+ * Days read in a row: up to today (or yesterday, while today has nothing
+ * yet), and the longest there has been. A day counts once its reader has
+ * been connected, so a run can look broken until then.
+ */
+export function streaks(days: Day[], now = today()): { current: number; best: number } {
+  const read = new Set(days.map((d) => d.day));
+  let current = 0;
+  for (let day = read.has(now) ? now : addDays(now, -1); read.has(day); day = addDays(day, -1)) current++;
+  let best = 0;
+  for (const day of read) {
+    // Only from the first day of a run.
+    if (read.has(addDays(day, -1))) continue;
+    let run = 1;
+    while (read.has(addDays(day, run))) run++;
+    best = Math.max(best, run);
+  }
+  return { current, best };
+}
+
+/** A year's reading: its time, the days with any, and the books opened. */
+export function yearTotals(days: Day[], year: number): { secs: number; days: number; books: number } {
+  const inYear = days.filter((d) => d.day.startsWith(`${year}-`));
+  const books = new Set(inYear.flatMap((d) => d.entries.map((e) => e.book.id)));
+  return { secs: inYear.reduce((n, d) => n + d.secs, 0), days: inYear.length, books: books.size };
+}
+
+/** A book's reading in a year: its time and the days it was read on. */
+export type YearBook = { book: LoggedBook; secs: number; days: number };
+
+/** The books read in a year, the most read first. */
+export function yearBooks(days: Day[], year: number): YearBook[] {
+  const books = new Map<number, YearBook>();
+  for (const d of days) {
+    if (!d.day.startsWith(`${year}-`)) continue;
+    for (const e of d.entries) {
+      const b = books.get(e.book.id) ?? { book: e.book, secs: 0, days: 0 };
+      b.secs += e.secs;
+      b.days += 1;
+      books.set(e.book.id, b);
+    }
+  }
+  return [...books.values()].sort((a, b) => b.secs - a.secs);
+}
+
+/** The most a book was read in two days running: when, and whether both days had any. */
+export type Binge = { book: LoggedBook; secs: number; day: string; twoDays: boolean };
+
+/**
+ * Each book's biggest two days running that start in a year, the biggest
+ * first: the books that couldn't be put down.
+ */
+export function binges(days: Day[], year: number): Binge[] {
+  // Book → day → seconds, over every year: a pair can run into January.
+  const read = new Map<number, { book: LoggedBook; on: Map<string, number> }>();
+  for (const d of days) {
+    for (const e of d.entries) {
+      const b = read.get(e.book.id) ?? { book: e.book, on: new Map<string, number>() };
+      b.on.set(d.day, e.secs);
+      read.set(e.book.id, b);
+    }
+  }
+  const best: Binge[] = [];
+  for (const { book, on } of read.values()) {
+    let top: Binge | null = null;
+    for (const [day, secs] of on) {
+      if (!day.startsWith(`${year}-`)) continue;
+      const next = on.get(addDays(day, 1)) ?? 0;
+      if (!top || secs + next > top.secs) top = { book, secs: secs + next, day, twoDays: next > 0 };
+    }
+    if (top) best.push(top);
+  }
+  return best.sort((a, b) => b.secs - a.secs);
+}
+
+/** When in the week a year's reading happened: seconds by weekday (Monday first) and hour of the day. */
+export type Rhythm = {
+  hours: number[][];
+  /** The three hours running with the most reading (the first of them), and the weekday with the most; null with none. */
+  peak: { hour: number; weekday: number } | null;
+};
+
+/**
+ * A year's reading by weekday and hour, in the local time zone. A sitting
+ * that runs across hours gives each its share of the time actually read.
+ */
+export function rhythm(sessions: ReadingSession[], year: number): Rhythm {
+  const hours = Array.from({ length: 7 }, () => new Array<number>(24).fill(0));
+  for (const s of sessions) {
+    if (new Date(s.started * 1000).getFullYear() !== year || s.activeSecs <= 0) continue;
+    // A sitting left open for days says nothing of when: its start has it all.
+    const span = s.ended - s.started;
+    if (span <= 0 || span > 86_400) {
+      const at = new Date(s.started * 1000);
+      hours[(at.getDay() + 6) % 7]![at.getHours()]! += s.activeSecs;
+      continue;
+    }
+    for (let from = s.started; from < s.ended;) {
+      const at = new Date(from * 1000);
+      const next = new Date(at.getFullYear(), at.getMonth(), at.getDate(), at.getHours() + 1).getTime() / 1000;
+      const to = Math.min(s.ended, next > from ? next : from + 3600);
+      hours[(at.getDay() + 6) % 7]![at.getHours()]! += (s.activeSecs * (to - from)) / span;
+      from = to;
+    }
+  }
+  const byHour = Array.from({ length: 24 }, (_, h) => hours.reduce((n, day) => n + day[h]!, 0));
+  const byDay = hours.map((day) => day.reduce((n, secs) => n + secs, 0));
+  if (!byDay.some((secs) => secs > 0)) return { hours, peak: null };
+  // Three hours running, round midnight too.
+  const window = (h: number) => byHour[h]! + byHour[(h + 1) % 24]! + byHour[(h + 2) % 24]!;
+  let hour = 0;
+  for (let h = 1; h < 24; h++) if (window(h) > window(hour)) hour = h;
+  return { hours, peak: { hour, weekday: byDay.indexOf(Math.max(...byDay)) } };
+}
+
+/** The years the log covers, through this one, newest first. */
+export function logYears(days: Day[]): number[] {
+  const now = new Date().getFullYear();
+  const first = Math.min(now, Number(days.at(-1)?.day.slice(0, 4) ?? now));
+  return Array.from({ length: now - first + 1 }, (_, i) => now - i);
+}
+
+/** The last seven days, oldest first, with what was read on each. */
+export function lastWeek(days: Day[], now = today()): { day: string; secs: number }[] {
+  const read = new Map(days.map((d) => [d.day, d.secs]));
+  return Array.from({ length: 7 }, (_, i) => addDays(now, i - 6)).map((day) => ({ day, secs: read.get(day) ?? 0 }));
+}
+
+/** How long ago a book still counts as being read (days). */
+const CURRENT = 30;
+
+/**
+ * The books being read: read in the last month and not finished, the latest
+ * first. `progress` is 0–1 where anything says: the reader's own percent,
+ * else where its last session ended, else `synced` (a position synced
+ * through the library server, by library book id).
+ */
+export function currentlyReading(
+  readings: LoggedReading[],
+  synced: (bookId: number) => number | null,
+  limit = 3,
+): (LoggedReading & { progress: number | null; left: number | null })[] {
+  const since = Date.now() / 1000 - CURRENT * 86_400;
+  return readings
+    .filter((r) => r.lastAt >= since)
+    .map((r) => {
+      const progress =
+        (r.book.percent != null ? r.book.percent / 100 : null) ??
+        r.endProgress ??
+        (r.book.bookId != null ? synced(r.book.bookId) : null);
+      // The reader's own figure where it has one (Kobo's "hours to go"): it knows its pace.
+      return { ...r, progress, left: r.book.leftSecs ?? timeLeft(r.secs, progress) };
+    })
+    .filter((r) => r.progress == null || r.progress < 1)
+    .sort((a, b) => b.lastAt - a.lastAt)
+    .slice(0, limit);
+}
+
+/**
+ * About how long the rest of a book will take (seconds), at the pace of
+ * what's been read; null before there's enough of it to go by.
+ */
+export function timeLeft(secs: number, progress: number | null): number | null {
+  if (progress == null || progress < 0.03 || progress >= 1 || secs < 300) return null;
+  return (secs / progress) * (1 - progress);
+}
+
+/** "6h 20m read over 9 days", for a book's details. */
+export function totalsLine(t: BookTotals): string {
+  return `${duration(t.secs)} read over ${plural(t.days, 'day', 'days')}`;
+}
+
+/** A library book's reading: the days it was read on (oldest first), its time, and about how long is left. */
+export type BookReading = {
+  days: { day: string; secs: number }[];
+  /** The first and last of those days. */
+  first: string;
+  last: string;
+  secs: number;
+  longest: number;
+  left: number | null;
+};
+
+/**
+ * What the log holds of a library book, whichever readers it was read on;
+ * null when it holds nothing. `synced` is how far through it is, where
+ * that's known from elsewhere (a position synced through the library server).
+ */
+export function bookReading(
+  days: Day[],
+  readings: LoggedReading[],
+  bookId: number,
+  synced: number | null,
+): BookReading | null {
+  const on = new Map<string, number>();
+  for (const d of days) {
+    for (const e of d.entries) {
+      if (e.book.bookId === bookId) on.set(d.day, (on.get(d.day) ?? 0) + e.secs);
+    }
+  }
+  if (!on.size) return null;
+  const read = [...on].map(([day, secs]) => ({ day, secs })).sort((a, b) => (a.day < b.day ? -1 : 1));
+  const secs = read.reduce((n, d) => n + d.secs, 0);
+  // The reader it was last read on says how far and how long is left.
+  const latest = readings.filter((r) => r.book.bookId === bookId).sort((a, b) => b.lastAt - a.lastAt)[0];
+  const progress = (latest?.book.percent != null ? latest.book.percent / 100 : null) ?? latest?.endProgress ?? synced;
+  const left = progress != null && progress >= 1 ? null : (latest?.book.leftSecs ?? timeLeft(secs, progress));
+  return {
+    days: read,
+    first: read[0]?.day ?? '',
+    last: read[read.length - 1]?.day ?? '',
+    secs,
+    longest: Math.max(...read.map((d) => d.secs)),
+    left,
+  };
+}
+
+/** Pick KOReader's statistics file, Kobalt's database or Kobo's and take it into the log. */
+export async function importStatisticsFile(): Promise<void> {
+  const path = await api.chooseStatisticsFile();
+  if (!path) return;
+  try {
+    const r = await api.importReadingStatistics(path);
+    await refreshReadingLog();
+    if (!r.sessions) toast('That file has no reading in it yet.');
+    else if (!r.added) toast('Nothing new: the log already has all of it.');
+    else
+      toast(`Added ${plural(r.added, 'reading session', 'reading sessions')} from ${plural(r.books, 'book', 'books')}`);
+  } catch (err) {
+    toast(errorMessage(err), { error: true });
+  }
+}
+
+export type { ReadingSession };

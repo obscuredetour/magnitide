@@ -1,11 +1,14 @@
 import { For, Show } from 'solid-js';
 import ChevronDown from 'lucide-solid/icons/chevron-down';
+import ChevronsUpDown from 'lucide-solid/icons/chevrons-up-down';
+import LibraryBig from 'lucide-solid/icons/library-big';
 
 import { api, errorMessage, fileManagerName, type LibraryKind } from '../api';
 import { chooseLibrary, createLibrary, library, openLibrary, recentLibraries } from '../library';
 import { startImport } from '../importer';
 import { chooseAndAddBooks } from '../adder';
 import { toast } from '../toast';
+import { menuAbove, sidebarRow, statusButton, toolbarButton } from '../buttons';
 import { Menu, MenuItem, MenuLabel, MenuSeparator } from './Menu';
 import { Icon } from './Icon';
 
@@ -29,8 +32,19 @@ function KindBadge(props: { kind: LibraryKind; class?: string }) {
   );
 }
 
-export function LibraryMenu() {
+/**
+ * The open library, and a menu to switch to another. It lives at the
+ * sidebar's foot; in the status bar while the sidebar is hidden; and in the
+ * toolbar when no library is open (there's neither then).
+ */
+export function LibraryMenu(props: { where: 'sidebar' | 'status' | 'toolbar' }) {
   const others = () => recentLibraries().filter((r) => r.path !== library()?.path);
+  const buttonClass = () =>
+    ({
+      sidebar: sidebarRow,
+      status: `max-w-56 text-fg ${statusButton}`,
+      toolbar: `flex max-w-56 min-w-0 gap-1.5 px-2 ${toolbarButton}`,
+    })[props.where];
 
   const showFolder = async () => {
     try {
@@ -44,13 +58,18 @@ export function LibraryMenu() {
     <Menu
       label="Library"
       title={library()?.path ?? 'Open a library'}
-      class="-ml-2 min-w-0"
-      buttonClass="flex max-w-full min-w-0 items-baseline gap-2 rounded-control px-2 py-[5px] hover:bg-hover aria-expanded:bg-hover"
-      panelClass="w-80"
+      class="min-w-0"
+      buttonClass={buttonClass()}
+      panelClass={`w-80 ${props.where === 'toolbar' ? '' : menuAbove}`}
       button={
         <>
-          <span class="truncate font-sans text-[15px] font-semibold">{library()?.name ?? 'Magnitide'}</span>
-          <Icon of={ChevronDown} size={12} class="self-center text-muted" />
+          <Show when={props.where === 'sidebar'}>
+            <Icon of={LibraryBig} class="flex-none text-muted" />
+          </Show>
+          <span class="min-w-0 truncate font-semibold" classList={{ 'flex-1': props.where === 'sidebar' }}>
+            {library()?.name ?? 'Magnitide'}
+          </span>
+          <Icon of={props.where === 'toolbar' ? ChevronDown : ChevronsUpDown} size={12} class="flex-none text-muted" />
         </>
       }
     >

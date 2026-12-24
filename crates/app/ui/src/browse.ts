@@ -65,6 +65,21 @@ export const anyQuery = (c: Category): string => `${c.field}:`;
 /** The search for books with none. */
 export const noneQuery = (c: Category): string => `-${c.field}:`;
 
+/** What the sidebar calls each detail a book can lack, by its search field (see `api.missing`). */
+const MISSING_LABELS: Record<string, string> = {
+  cover: 'Cover',
+  description: 'Description',
+  tags: 'Tags',
+  publisher: 'Publisher',
+  published: 'Published Date',
+  identifiers: 'Identifiers',
+  language: 'Language',
+  author: 'Author',
+};
+export const missingLabel = (field: string): string => MISSING_LABELS[field] ?? field;
+/** The search for books that lack this detail. */
+export const missingQuery = (field: string): string => `-${field}:`;
+
 /** Whether this exact search is the one showing. */
 export const isActive = (q: string): boolean => query().trim() === q;
 
@@ -83,6 +98,14 @@ export { sidebarMode };
 export function setSidebarMode(mode: SidebarMode): void {
   setSidebarModeSignal(mode);
   storage.set('sidebarMode', mode);
+}
+
+/** Whether the sidebar's Missing list is open. */
+const [missingOpen, setMissingOpen] = createSignal(storage.get('browseMissing') === 'open');
+export { missingOpen };
+export function toggleMissing(): void {
+  setMissingOpen(!missingOpen());
+  storage.set('browseMissing', missingOpen() ? 'open' : 'closed');
 }
 
 function storedExpanded(): Set<FacetKey> {
@@ -132,5 +155,13 @@ export const [facets] = createRoot(() =>
   createResource(
     () => [library(), editRevision()] as const,
     ([lib]) => (lib ? api.facets().catch(() => null) : null),
+  ),
+);
+
+/** How many books lack each detail every book should have, the most lacked first. */
+export const [missing] = createRoot(() =>
+  createResource(
+    () => [library(), editRevision()] as const,
+    ([lib]) => (lib ? api.missing().catch(() => null) : null),
   ),
 );

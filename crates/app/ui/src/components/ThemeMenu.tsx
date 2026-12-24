@@ -2,6 +2,7 @@ import { For } from 'solid-js';
 import Contrast from 'lucide-solid/icons/contrast';
 
 import { setTheme, themeAttrs, themeChoice, themes } from '../theme';
+import { menuAbove, statusIcon } from '../buttons';
 import { AccentPicker } from './AccentPicker';
 import { Menu, MenuItem, MenuLabel, MenuSeparator } from './Menu';
 import { Icon } from './Icon';
@@ -29,8 +30,10 @@ export function ThemeMenu() {
       label="Theme"
       iconOnly
       align="end"
-      buttonClass="grid size-8 place-items-center rounded-control hover:bg-hover aria-expanded:bg-hover"
-      button={<Icon of={Contrast} size={16} class="text-muted" />}
+      // In the status bar, so it opens upward.
+      buttonClass={statusIcon}
+      panelClass={menuAbove}
+      button={<Icon of={Contrast} />}
     >
       <MenuLabel>Theme</MenuLabel>
       <MenuItem checked={themeChoice() === 'system'} onSelect={() => setTheme('system')}>

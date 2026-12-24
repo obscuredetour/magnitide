@@ -28,6 +28,7 @@ pub mod names;
 pub mod pages;
 pub mod paths;
 pub mod positions;
+pub mod readlog;
 pub mod shelves;
 pub mod tidy;
 pub mod values;

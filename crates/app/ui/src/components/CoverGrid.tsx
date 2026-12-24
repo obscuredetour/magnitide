@@ -8,6 +8,7 @@ import { seriesBadges } from '../view';
 import { Cover } from './Cover';
 import { EmptyNote } from './Mark';
 import { Icon } from './Icon';
+import { ScrollLine } from './ScrollLine';
 import { credited } from '../fields';
 
 // Layout constants (CSS px).
@@ -154,6 +155,7 @@ export function CoverGrid(props: Props) {
       aria-label="Books"
       onScroll={onScroll}
     >
+      <ScrollLine />
       <div class="w-px" style={{ height: `${contentHeight()}px` }} />
       <Show when={props.items.length === 0}>
         <EmptyNote message={props.emptyMessage} mark={props.emptyMark} />

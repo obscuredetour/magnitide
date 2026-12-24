@@ -12,6 +12,7 @@ mod menu;
 mod plugins;
 mod reader;
 mod reading;
+mod reading_log;
 mod server;
 mod themes;
 mod updates;
@@ -174,6 +175,8 @@ fn main() {
             reader::close_comic,
             reader::save_reading_progress,
             reading::reading_states,
+            reading_log::reading_log,
+            reading_log::import_reading_statistics,
             commands::open_library,
             commands::close_library,
             commands::create_library,
@@ -218,6 +221,7 @@ fn main() {
             commands::add_to_shelf,
             commands::make_shelves,
             commands::facets,
+            commands::missing,
             commands::merge_values,
             commands::split_tags,
             commands::remove_values,

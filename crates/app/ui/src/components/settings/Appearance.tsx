@@ -1,7 +1,16 @@
-import { createSignal, For } from 'solid-js';
+import { createSignal, For, Show } from 'solid-js';
 
 import { keys } from '../../keys';
-import { setSeriesBadges, setToolbarLayout, setViewMode, seriesBadges, toolbarLayout, viewMode } from '../../view';
+import {
+  readingPageShown,
+  setReadingPageShown,
+  setSeriesBadges,
+  setStartPage,
+  setViewMode,
+  seriesBadges,
+  startPage,
+  viewMode,
+} from '../../view';
 import { resetZoom, tryZoom, ZOOM_STEPS, zoom, zoomLabel } from '../../zoom';
 import { CoverSizeSlider } from '../CoverSizeSlider';
 import { button, Group, Heading, Row, Segmented, Toggle } from './parts';
@@ -58,17 +67,26 @@ export function Appearance() {
 
       <Group title="Window">
         <InterfaceSize />
-        <Row label="Toolbar" description="Two rows, or everything in one to leave more room for books.">
-          <Segmented
-            label="Toolbar"
-            value={toolbarLayout()}
-            options={[
-              ['two-rows', 'Two Rows'],
-              ['one-row', 'One Row'],
-            ]}
-            onChange={setToolbarLayout}
-          />
+        <Row
+          label="Reading page"
+          description={`When you read and for how long, as your e-readers recorded it: at the sidebar's top, or ${keys('mod+3')}.`}
+        >
+          <Toggle label="Reading page" checked={readingPageShown()} onChange={setReadingPageShown} />
         </Row>
+        <Show when={readingPageShown()}>
+          <Row label="Open to" description="What the window shows when Magnitide starts.">
+            <Segmented
+              label="Open to"
+              value={startPage()}
+              options={[
+                ['library', 'Library'],
+                ['reading', 'Reading'],
+                ['last', 'Last Shown'],
+              ]}
+              onChange={setStartPage}
+            />
+          </Row>
+        </Show>
       </Group>
 
       <Group title="Books">

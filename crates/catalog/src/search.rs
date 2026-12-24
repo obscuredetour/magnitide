@@ -41,6 +41,8 @@ enum Field {
     Formats,
     Comments,
     Rating,
+    Cover,
+    Published,
     Custom(String),
 }
 
@@ -56,8 +58,10 @@ impl Field {
             "language" | "languages" => Self::Languages,
             "identifier" | "identifiers" | "id" => Self::Identifiers,
             "format" | "formats" => Self::Formats,
-            "comments" => Self::Comments,
+            "comments" | "description" => Self::Comments,
             "rating" | "ratings" => Self::Rating,
+            "cover" => Self::Cover,
+            "published" | "pubdate" => Self::Published,
             n if n.starts_with('#') && n.len() > 1 => Self::Custom(n.to_owned()),
             other => bail!("unknown search field {other:?}"),
         })
@@ -113,7 +117,12 @@ impl Term {
                 b.identifiers.iter().any(|(k, v)| hit(&format!("{k}:{v}")) || (self.exact && hit(k)))
             }
             Some(Field::Formats) => b.formats.iter().any(|f| hit(&f.format)),
-            Some(Field::Comments) => opt(&b.comments),
+            // One that's only whitespace is no description.
+            Some(Field::Comments) => b.comments.as_deref().is_some_and(|c| !c.trim().is_empty() && hit(c)),
+            // There is one or there isn't: `cover:`, `-cover:`.
+            Some(Field::Cover) => b.has_cover,
+            // As a date: `published:1974`, `published:1974-05`.
+            Some(Field::Published) => b.pubdate.is_some_and(|d| hit(&d.format("%Y-%m-%d").to_string())),
             // In stars ("4", "3.5"); an empty value is any rating at all.
             // Always the whole value: "5" is not part of "4.5".
             Some(Field::Rating) => b
@@ -201,5 +210,23 @@ mod tests {
         assert!(finds("identifier:=isbn") && finds("identifier:isbn:97") && !finds("identifier:=isb"));
         let unrated = Book::default();
         assert!(!Query::parse("rating:").unwrap().matches(&unrated));
+    }
+
+    #[test]
+    fn covers_dates_and_blank_descriptions() {
+        use chrono::TimeZone;
+        let b = Book {
+            has_cover: true,
+            pubdate: Some(chrono::Utc.with_ymd_and_hms(1974, 5, 1, 0, 0, 0).unwrap()),
+            comments: Some(" \n".into()),
+            ..Default::default()
+        };
+        let finds = |q: &str| Query::parse(q).unwrap().matches(&b);
+        assert!(finds("cover:") && !finds("-cover:"));
+        assert!(finds("published:") && finds("pubdate:1974-05") && !finds("published:1975"));
+        assert!(finds("-description:") && !finds("comments:"), "only whitespace is none");
+        let bare = Book::default();
+        let lacks = |q: &str| Query::parse(q).unwrap().matches(&bare);
+        assert!(lacks("-cover:") && lacks("-published:") && lacks("-comments:"));
     }
 }

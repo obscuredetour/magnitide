@@ -447,6 +447,34 @@ fn facets_of(catalog: &magnitide_catalog::Catalog) -> Facets {
     }
 }
 
+/// The details every book should have, as search fields, for [`missing`].
+/// Not series or a rating: most books have no series, and a rating is the reader's to give.
+const EXPECTED: [&str; 8] =
+    ["cover", "description", "tags", "publisher", "published", "identifiers", "language", "author"];
+
+/// How many books lack each detail every book should have, by search field
+/// (`-field:` finds them), the most lacked first. Each is counted by that
+/// very search, so the count and what a click shows can't differ.
+#[tauri::command]
+pub async fn missing(state: State<'_, AppState>) -> CmdResult<Vec<FacetValue>> {
+    let lib = state.current().ok_or("No library is open")?;
+    Ok(missing_of(&lib.catalog))
+}
+
+fn missing_of(catalog: &magnitide_catalog::Catalog) -> Vec<FacetValue> {
+    let mut lacked: Vec<FacetValue> = EXPECTED
+        .iter()
+        .filter_map(|field| {
+            let query = Query::parse(&format!("-{field}:")).ok()?;
+            let count = catalog.books.iter().filter(|b| query.matches(b)).count();
+            Some(FacetValue { value: (*field).to_owned(), count })
+        })
+        .collect();
+    // Stable: ties keep the order above.
+    lacked.sort_by_key(|v| std::cmp::Reverse(v.count));
+    lacked
+}
+
 /// Merge or rename shared names (see `Library::merge_values`).
 #[tauri::command]
 pub async fn merge_values(
@@ -1225,6 +1253,28 @@ mod tests {
         assert_eq!(pairs(&f.tags), [("Fantasy".to_owned(), 2), ("scifi".to_owned(), 2)]);
         assert_eq!(pairs(&f.authors), [("Ann".to_owned(), 3)]);
         assert_eq!(pairs(&f.ratings), [("5".to_owned(), 1), ("4".to_owned(), 1)], "highest first");
+    }
+
+    #[test]
+    fn counts_what_is_missing() {
+        let books = vec![
+            Book { authors: vec!["Ann".into()], has_cover: true, tags: vec!["x".into()], ..Default::default() },
+            Book {
+                authors: vec!["Ann".into()],
+                has_cover: true,
+                comments: Some("<p>Good.</p>".into()),
+                ..Default::default()
+            },
+            Book { authors: vec!["Ann".into()], ..Default::default() },
+        ];
+        let m = missing_of(&magnitide_catalog::Catalog::new(None, vec![], books, vec![]));
+        let count = |field: &str| m.iter().find(|v| v.value == field).map(|v| v.count);
+        assert_eq!(m.len(), EXPECTED.len(), "every field is one the search knows");
+        assert_eq!(
+            (count("cover"), count("tags"), count("description"), count("author")),
+            (Some(1), Some(2), Some(2), Some(0))
+        );
+        assert_eq!(m[0].count, 3, "the most lacked first");
     }
 
     #[test]

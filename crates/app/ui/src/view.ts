@@ -134,28 +134,6 @@ export function setBlendAllThemes(on: boolean): void {
   storage.set('blendAllThemes', on ? 'on' : 'off');
 }
 
-/**
- * The toolbar: two rows (the library, devices and app controls above; the
- * sidebar, search and how books show below), or everything in one row.
- */
-export type ToolbarLayout = 'two-rows' | 'one-row';
-const [toolbarLayout, setToolbarLayoutSignal] = createSignal<ToolbarLayout>(
-  storage.get('toolbar') === 'one-row' ? 'one-row' : 'two-rows',
-);
-export { toolbarLayout };
-
-/** On <html>, for the toolbar's height (styles.css). */
-function applyToolbar(layout: ToolbarLayout): void {
-  document.documentElement.dataset.toolbar = layout;
-}
-applyToolbar(toolbarLayout());
-
-export function setToolbarLayout(layout: ToolbarLayout): void {
-  setToolbarLayoutSignal(layout);
-  applyToolbar(layout);
-  storage.set('toolbar', layout);
-}
-
 /** Alternating row colours in the list view; on unless turned off. */
 const [zebraRows, setZebraRowsSignal] = createSignal(storage.get('tableZebra') !== 'off');
 export { zebraRows };
@@ -180,6 +158,42 @@ export function setDetailsWidth(n: number, save = true): void {
   const w = clampDetails(n);
   setDetailsWidthSignal(w);
   if (save) storage.set('detailsWidth', String(w));
+}
+
+/** What the window shows: the library's books, or the Reading page (the reading log, see readingLog.ts). */
+export type Page = 'library' | 'reading';
+/** What it opens to: one of them, or whichever was showing last. */
+export type StartPage = Page | 'last';
+
+/** The Reading page, and the switch to it in the toolbar; there unless turned off. */
+const [readingPageShown, setReadingPageShownSignal] = createSignal(storage.get('readingPage') !== 'off');
+export { readingPageShown };
+
+const storedStart = storage.get('startPage');
+const [startPage, setStartPageSignal] = createSignal<StartPage>(
+  storedStart === 'reading' || storedStart === 'last' ? storedStart : 'library',
+);
+export { startPage };
+
+export function setStartPage(start: StartPage): void {
+  setStartPageSignal(start);
+  storage.set('startPage', start);
+}
+
+const opensToReading = () =>
+  readingPageShown() && (startPage() === 'reading' || (startPage() === 'last' && storage.get('page') === 'reading'));
+const [page, setPageSignal] = createSignal<Page>(opensToReading() ? 'reading' : 'library');
+export { page };
+
+export function setPage(to: Page): void {
+  setPageSignal(readingPageShown() ? to : 'library');
+  storage.set('page', page());
+}
+
+export function setReadingPageShown(on: boolean): void {
+  setReadingPageShownSignal(on);
+  storage.set('readingPage', on ? 'on' : 'off');
+  if (!on) setPage('library');
 }
 
 /** The shelves sidebar; shown unless turned off. */

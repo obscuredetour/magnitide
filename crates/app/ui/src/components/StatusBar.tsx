@@ -1,32 +1,86 @@
-import { For, Show } from 'solid-js';
+import { createResource, For, Show } from 'solid-js';
 import Check from 'lucide-solid/icons/check';
 import CircleAlert from 'lucide-solid/icons/circle-alert';
 import Clock from 'lucide-solid/icons/clock';
 import LoaderCircle from 'lucide-solid/icons/loader-circle';
+import Settings from 'lucide-solid/icons/settings';
 
 import { shownItems } from '../devices';
 import { clearJobs, type Job, jobs, markJobsSeen, runningJob, unseenFailures } from '../jobs';
-import { library } from '../library';
+import { api } from '../api';
+import { editRevision, library } from '../library';
+import { formatSize } from '../sizes';
+import { plural } from '../writeback';
+import { statusIcon } from '../buttons';
+import { keys } from '../keys';
+import { sidebarShown } from '../shell';
+import { ThemeMenu } from './ThemeMenu';
+import { DeviceMenu } from './DeviceMenu';
 import { Icon } from './Icon';
+import { LibraryMenu } from './LibraryMenu';
 import { Menu, MenuItem, MenuLabel, MenuSeparator } from './Menu';
 
 /** Detail lines shown per job; the rest are counted. */
 const DETAIL_LINES = 20;
 
-/** The bar along the bottom: how many books are shown, what's running, and this session's activity. */
-export function StatusBar() {
+/**
+ * The bar along the bottom: how many books are shown and the library's totals, what's running, this
+ * session's activity, and the app's own controls (theme, settings).
+ */
+export function StatusBar(props: { onOpenSettings(): void }) {
+  const total = () => library()?.bookCount ?? 0;
+  /** Whether a search, shelf or filter has narrowed what shows. */
+  const narrowed = () => shownItems().length !== total();
   const count = () => {
-    const total = library()?.bookCount ?? 0;
-    const shown = shownItems().length;
-    const books = total === 1 ? 'book' : 'books';
-    return shown === total
-      ? `${total.toLocaleString()} ${books}`
-      : `${shown.toLocaleString()} of ${total.toLocaleString()} ${books}`;
+    const books = total() === 1 ? 'book' : 'books';
+    return narrowed()
+      ? `${shownItems().length.toLocaleString()} of ${total().toLocaleString()} ${books}`
+      : `${total().toLocaleString()} ${books}`;
   };
+  // The library's totals. They follow the catalog: opening, adding and
+  // deleting (library) and edits (editRevision), as devices.ts does.
+  const [stats] = createResource(
+    () => [library(), editRevision()] as const,
+    ([lib]) => (lib ? api.libraryStats().catch(() => null) : null),
+  );
+  const totals = () => {
+    const s = stats();
+    return s
+      ? `${plural(s.authors, 'author', 'authors')} · ${plural(s.series, 'series', 'series')} · ${formatSize(s.totalBytes)}`
+      : '';
+  };
+  const formats = () =>
+    stats()
+      ?.formats.map((f) => `${f.format} ${f.count.toLocaleString()}`)
+      .join('\n') ?? '';
+  /**
+   * The whole library's totals sit beside the count only while the count is
+   * the whole library's: beside "12 of 105 books" they'd read as the 12's.
+   * Then they're in the count's tooltip, with the formats.
+   */
+  const tooltip = () =>
+    [narrowed() && totals() ? `In the library: ${totals()}` : '', formats()].filter(Boolean).join('\n');
   return (
-    <footer class="fixed inset-x-0 bottom-0 z-10 flex h-(--statusbar-h) items-center gap-3 border-t border-line bg-bg pr-2 pl-4 text-xs text-muted">
-      <span class="font-sans text-[12.5px] whitespace-nowrap tabular-nums">{count()}</span>
+    <footer class="fixed right-0 bottom-0 left-(--side-w) z-10 flex h-(--statusbar-h) items-center gap-3 border-t border-line bg-bg pr-2 pl-4 text-xs text-muted">
+      {/* The sidebar's foot has the library; without the sidebar, here. */}
+      <Show when={!sidebarShown()}>
+        <div class="-mr-1.5 -ml-1.5 flex min-w-0 items-center">
+          <LibraryMenu where="status" />
+        </div>
+      </Show>
+      <span class="flex min-w-0 gap-1.5 font-sans text-[12.5px] whitespace-nowrap tabular-nums" title={tooltip()}>
+        <span>{count()}</span>
+        {/* The first to go in a narrow window. */}
+        <Show when={!narrowed() && totals()}>
+          <span class="truncate text-faint max-[900px]:hidden" aria-label="Library totals">
+            · {totals()}
+          </span>
+        </Show>
+      </span>
       <div class="ml-auto flex min-w-0 items-center gap-2">
+        <Show when={!sidebarShown()}>
+          <DeviceMenu where="status" />
+        </Show>
         <Show when={runningJob()}>
           {(job) => (
             <span class="flex min-w-0 items-center gap-1.5" role="status">
@@ -36,6 +90,18 @@ export function StatusBar() {
           )}
         </Show>
         <ActivityMenu />
+        {/* The app's own, which aren't any page's: how it looks, and its settings. */}
+        <div class="flex items-center">
+          <ThemeMenu />
+          <button
+            class={statusIcon}
+            title={`Settings (${keys('mod+,')})`}
+            aria-label="Settings"
+            onClick={() => props.onOpenSettings()}
+          >
+            <Icon of={Settings} />
+          </button>
+        </div>
       </div>
     </footer>
   );

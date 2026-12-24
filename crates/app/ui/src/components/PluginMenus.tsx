@@ -1,14 +1,19 @@
 // Plugins' menus: Magnitide's own library actions first (one submenu per
 // plugin, or its one item), then GUI calibre plugins' menus as calibre
 // shows them on its toolbar. In the book menu (for the books it was opened
-// on) and behind the toolbar's Plugins button (for the selection, even if
+// on) and as the sidebar's Plugins section (for the selection, even if
 // empty).
 
-import { For, onMount, Show } from 'solid-js';
+import { createSignal, For, type JSX, onMount, Show } from 'solid-js';
+import ChevronRight from 'lucide-solid/icons/chevron-right';
 import Puzzle from 'lucide-solid/icons/puzzle';
+import Settings2 from 'lucide-solid/icons/settings-2';
 
 import type { NativeMenuItem, NativePlugin, PluginMenu, PluginMenuItem } from '../api';
+import { sidebarRow } from '../buttons';
 import { items, library, query, selectedIds } from '../library';
+import { storage } from '../storage';
+import { page } from '../view';
 import {
   guiPlugins,
   hasPluginMenus,
@@ -19,7 +24,7 @@ import {
   runPlugin,
 } from '../plugins';
 import { Icon } from './Icon';
-import { Menu, MenuItem, MenuLabel, MenuSeparator, SubMenu } from './Menu';
+import { ContextMenu, MenuItem, MenuLabel, MenuSeparator, SubMenu } from './Menu';
 
 /** Every plugin's menu, for the books `ids` gives when an item is chosen. calibre's load (starting calibre) when first shown. */
 export function PluginItems(props: { ids(): number[] }) {
@@ -36,13 +41,13 @@ export function PluginItems(props: { ids(): number[] }) {
   );
 }
 
-/** A library action's menu: its items, in a submenu when there are several. */
-function NativeActionItems(props: { plugin: NativePlugin; ids(): number[] }) {
+/** A library action's menu: its items, in a submenu when there are several (unless `flat`: the menu is already its own). */
+function NativeActionItems(props: { plugin: NativePlugin; ids(): number[]; flat?: boolean }) {
   const run = (item: NativeMenuItem) => void runNativeAction(props.plugin, item, props.ids());
   const disabled = (item: NativeMenuItem) => item.needsSelection && props.ids().length === 0;
   return (
     <Show
-      when={props.plugin.handles.menu.length > 1}
+      when={props.plugin.handles.menu.length > 1 && !props.flat}
       fallback={
         <For each={props.plugin.handles.menu}>
           {(item) => (
@@ -148,30 +153,170 @@ function PluginMenuItems(props: {
   );
 }
 
-/** The toolbar's Plugins button: shown when a plugin with a menu is on and the library is a Magnitide one. */
-export function PluginsMenu(props: { onManage(): void }) {
-  // The selection in list order, read when an item is chosen.
-  const selection = () => {
-    const chosen = selectedIds();
-    return items()
-      .filter((b) => chosen.has(b.id))
-      .map((b) => b.id);
+/**
+ * The selected books in list order, read when an action is chosen. None
+ * while the Reading page shows: the books aren't on screen to have chosen.
+ */
+const selection = () => {
+  if (page() !== 'library') return [];
+  const chosen = selectedIds();
+  return items()
+    .filter((b) => chosen.has(b.id))
+    .map((b) => b.id);
+};
+
+/** A plugin's row in the sidebar: an action that runs, or (`menu`) a menu that opens beside it. */
+function PluginRow(props: {
+  text: string;
+  title?: string;
+  disabled?: boolean;
+  menu?: boolean;
+  onPick(at: DOMRect): void;
+}) {
+  return (
+    <button
+      class={`${sidebarRow} disabled:text-faint disabled:hover:bg-transparent`}
+      disabled={props.disabled}
+      title={props.title}
+      aria-haspopup={props.menu ? 'menu' : undefined}
+      onClick={(e) => props.onPick(e.currentTarget.getBoundingClientRect())}
+    >
+      <Icon of={Puzzle} class="flex-none text-muted" />
+      <span class="min-w-0 flex-1 truncate">{props.text}</span>
+      <Show when={props.menu}>
+        <Icon of={ChevronRight} size={12} class="flex-none text-faint" />
+      </Show>
+    </button>
+  );
+}
+
+/**
+ * The sidebar's Plugins section: what the installed plugins do, a click
+ * away, for the selected books. A plugin with one action is a row that runs
+ * it; one with several opens its menu beside the row. calibre's GUI plugins
+ * are one row until their menus have loaded (which starts calibre), then a
+ * row each, as calibre gives each a toolbar button. Shown when a plugin with
+ * a menu is on and the library is a Magnitide one.
+ */
+export function PluginsSection(props: { onManage(): void }) {
+  const [open, setOpen] = createSignal(storage.get('pluginsSection') !== 'closed');
+  const toggle = () => {
+    setOpen(!open());
+    storage.set('pluginsSection', open() ? 'open' : 'closed');
   };
-  const count = () => selectedIds().size;
+  /** The menu that's open beside a row, and what it holds. */
+  const [menu, setMenu] = createSignal<{ x: number; y: number; label: string; items: () => JSX.Element } | null>(null);
+  const beside = (at: DOMRect, label: string, items: () => JSX.Element) =>
+    setMenu({ x: at.right + 6, y: at.top - 4, label, items });
+  const count = () => selection().length;
+  const needs = (item: NativeMenuItem) => item.needsSelection && count() === 0;
+  const runCalibre = (m: PluginMenu, item: PluginMenuItem | null, texts: string[]) =>
+    void runPlugin(m, item, texts, selection(), query());
+
   return (
     <Show when={hasPluginMenus() && library()?.kind === 'magnitide'}>
-      <Menu
-        label="Plugins"
-        iconOnly
-        align="end"
-        buttonClass="grid size-8 place-items-center rounded-control hover:bg-hover aria-expanded:bg-hover"
-        button={<Icon of={Puzzle} size={16} class="text-muted" />}
-      >
-        <MenuLabel>Plugins · {count() ? `${count().toLocaleString()} selected` : 'nothing selected'}</MenuLabel>
-        <PluginItems ids={selection} />
-        <MenuSeparator />
-        <MenuItem onSelect={() => props.onManage()}>Manage Plugins…</MenuItem>
-      </Menu>
+      <div class="flex items-center">
+        <button
+          class="flex flex-1 cursor-default items-center gap-1 px-2 pt-3 pb-1 text-left text-[11px] font-semibold tracking-[.06em] text-muted uppercase hover:text-fg"
+          aria-expanded={open()}
+          title={count() ? `For the ${count().toLocaleString()} selected` : 'Nothing selected'}
+          onClick={toggle}
+        >
+          Plugins
+          <Icon of={ChevronRight} size={12} class={`transition-transform ${open() ? 'rotate-90' : ''}`} />
+        </button>
+        <button
+          class="mt-2 grid size-6 cursor-pointer place-items-center rounded-control text-muted hover:bg-hover hover:text-fg"
+          title="Manage plugins"
+          aria-label="Manage plugins"
+          onClick={() => props.onManage()}
+        >
+          <Icon of={Settings2} />
+        </button>
+      </div>
+      <Show when={open()}>
+        <div class="max-h-44 overflow-y-auto">
+          <For each={nativeActions()}>
+            {(p) => (
+              <Show
+                when={p.handles.menu.length > 1}
+                fallback={
+                  <For each={p.handles.menu}>
+                    {(item) => (
+                      <PluginRow
+                        text={item.text}
+                        title={needs(item) ? `${p.manifest.name}: select books first` : p.manifest.name}
+                        disabled={needs(item)}
+                        onPick={() => void runNativeAction(p, item, selection())}
+                      />
+                    )}
+                  </For>
+                }
+              >
+                <PluginRow
+                  text={p.manifest.name}
+                  menu
+                  onPick={(at) =>
+                    beside(at, p.manifest.name, () => <NativeActionItems plugin={p} ids={selection} flat />)
+                  }
+                />
+              </Show>
+            )}
+          </For>
+          <Show when={guiPlugins().length}>
+            <Show
+              when={pluginMenus()}
+              fallback={
+                <PluginRow
+                  text="calibre Plugins"
+                  title={guiPlugins().join(', ')}
+                  menu
+                  onPick={(at) => beside(at, 'calibre plugins', () => <CalibrePluginItems ids={selection} />)}
+                />
+              }
+            >
+              {(m) => (
+                <For each={m().menus}>
+                  {(pm) => (
+                    <PluginRow
+                      text={pm.text}
+                      title={pm.plugin}
+                      menu={pm.items.length > 0}
+                      onPick={(at) =>
+                        pm.items.length
+                          ? beside(at, pm.text, () => (
+                              <>
+                                <Show when={pm.main}>
+                                  <MenuItem onSelect={() => runCalibre(pm, null, [])}>{pm.text}</MenuItem>
+                                  <MenuSeparator />
+                                </Show>
+                                <PluginMenuItems
+                                  items={pm.items}
+                                  texts={[]}
+                                  run={(item, texts) => runCalibre(pm, item, texts)}
+                                />
+                              </>
+                            ))
+                          : runCalibre(pm, null, [])
+                      }
+                    />
+                  )}
+                </For>
+              )}
+            </Show>
+          </Show>
+        </div>
+      </Show>
+      <Show when={menu()}>
+        {(m) => (
+          <ContextMenu label={m().label} x={m().x} y={m().y} onClose={() => setMenu(null)}>
+            <MenuLabel>
+              {m().label} · {count() ? `${count().toLocaleString()} selected` : 'nothing selected'}
+            </MenuLabel>
+            {m().items()}
+          </ContextMenu>
+        )}
+      </Show>
     </Show>
   );
 }

@@ -244,6 +244,15 @@ one thing it writes is KOReader reading positions, in their own database.
   `reading-positions.sqlite` in the app's data folder, never in a library,
   keyed by user name and KOReader's document fingerprint
   (`core::fingerprint::partial_md5`, checked against KOReader's own value).
+- **KOReader reading statistics** (`stats`): KOReader's statistics plugin
+  syncs `statistics.sqlite3` with a folder in its "cloud storage", and
+  WebDAV is one kind: it fetches the folder's copy, merges it with its own
+  and uploads the result. `/dav` is that folder, with just the WebDAV that
+  takes (`PROPFIND` to choose it, `GET`, and `PUT` with the `If-Match`
+  KOReader sends, answered 412 when another device got there first). Only
+  that file is kept, one per user name, in `koreader-statistics/` in the
+  app's data folder, and each upload is read into the reading log. Signing
+  in is the server's Basic auth.
 - **Positions reach the library** (`core::positions`): the library keeps
   the fingerprints a book can be known by: its own files' (taken when first
   needed, again when a file's mtime changes, in `files.fingerprint`) and

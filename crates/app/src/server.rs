@@ -132,6 +132,9 @@ impl Source for Open {
     fn position_synced(&self, _user: &str, position: &magnitide_server::kosync::Position) {
         crate::reading::position_synced(&self.0, position);
     }
+    fn statistics_received(&self, _user: &str, file: &Path) {
+        crate::reading_log::statistics_received(&self.0, file);
+    }
 }
 
 /// The server's settings file: on or off, the port, and only where there's
@@ -166,7 +169,9 @@ fn apply(app: &AppHandle, s: &Settings) {
     };
     // Reading positions from KOReader's progress sync: the app's, not any library's (see reading.rs).
     let sync_db = crate::reading::store_path(app);
-    let config = Config { port: s.port, password: s.password.clone(), cache_dir, sync_db };
+    // KOReader's statistics, as it uploads them: read into the reading log (see reading_log.rs).
+    let stats_dir = crate::reading_log::uploads_dir(app);
+    let config = Config { port: s.port, password: s.password.clone(), cache_dir, sync_db, stats_dir };
     match Server::start(config, Arc::new(Open(app.clone()))) {
         Ok(started) => server.server = Some(started),
         Err(e) => server.error = Some(format!("The server couldn't start: {e}.")),
