@@ -153,6 +153,14 @@ function rememberLibrary(info: LibraryInfo): void {
 
 let refreshSeq = 0;
 
+/** Whether to report how long listing and painting take (MAGNITIDE_TIMING). */
+const timingOn = api.timingEnabled().catch(() => false);
+
+/** Whether the timing run has listed a second time. */
+let timedRepeat = false;
+
+const nextPaint = () => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+
 /**
  * Every row the backend has sent for the open library, by book id. A search
  * or a sort answers with ids and only the rows that are new or have changed
@@ -190,14 +198,29 @@ async function listRows(seq: number): Promise<BookRow[] | null> {
 export async function refresh(): Promise<void> {
   const seq = ++refreshSeq;
   try {
+    const timing = await timingOn;
+    const t0 = performance.now();
     const call = listing.then(() => (seq === refreshSeq ? listRows(seq) : null));
     listing = call.catch(() => undefined);
     const result = await call;
     if (!result || seq !== refreshSeq) return;
+    const t1 = performance.now();
     batch(() => {
       setItems(result);
       setQueryError(null);
     });
+    if (timing) {
+      await nextPaint();
+      const t2 = performance.now();
+      void api.logTiming(
+        `listBookIds: ${result.length} rows; round trip ${Math.round(t1 - t0)} ms, then ${Math.round(t2 - t1)} ms to paint`,
+      );
+      // The first listing sends every row; a second shows what a search or a sort costs after that.
+      if (!timedRepeat) {
+        timedRepeat = true;
+        void refresh();
+      }
+    }
   } catch (err) {
     if (seq === refreshSeq) setQueryError(errorMessage(err));
   }
@@ -346,8 +369,10 @@ export async function chooseLibrary(): Promise<void> {
   if (create) await createLibrary();
 }
 
-/** Startup: the last library used here, else calibre's current one. */
+/** Startup: a folder given on the command line, else the last library used here, else calibre's current one. */
 export async function openInitialLibrary(): Promise<void> {
+  const given = await api.startupLibrary().catch(() => null);
+  if (given && (await openLibrary(given))) return;
   const last = storage.get('libraryPath');
   if (!(last && (await openLibrary(last)))) await openLibrary(null);
 }

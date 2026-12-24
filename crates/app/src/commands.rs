@@ -96,7 +96,12 @@ pub async fn open_library(app: AppHandle, state: State<'_, AppState>, path: Opti
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| format!("{e:#}"))?;
+    .map_err(|e| format!("{e:#}"))
+    .inspect_err(|e| crate::timing::log(format_args!("open_library: failed: {e}")))?;
+    crate::timing::log(format_args!(
+        "open_library: {} ({} books) loaded in {} ms",
+        info.path, info.book_count, info.load_ms
+    ));
 
     if let Some(prev) = state.current().filter(|prev| !same_path(&prev.root, &loaded.root)) {
         drop(prev);
@@ -996,7 +1001,9 @@ pub async fn list_book_ids(
     reset: bool,
 ) -> CmdResult<BookList> {
     let lib = state.current().ok_or("No library is open")?;
+    let t = Instant::now();
     let books = matching(&lib, &query, sort, dir, field.as_deref())?;
+    let searched = t.elapsed();
 
     // The first listing of a catalog hashes every row, and sends the rows it made for that.
     let mut built = HashMap::new();
@@ -1007,6 +1014,22 @@ pub async fn list_book_ids(
     });
     let changed = state.sent.lock().unwrap_or_else(|e| e.into_inner()).changed(&lib.root, reset, &books, hashes, built);
     let list = BookList { ids: books.iter().map(|b| b.id).collect(), changed };
+
+    if crate::timing::enabled() {
+        let built = t.elapsed() - searched;
+        // Tauri serializes the list again to send it; this measures what that costs.
+        let t = Instant::now();
+        let bytes = serde_json::to_vec(&list).map(|v| v.len()).unwrap_or_default();
+        crate::timing::log(format_args!(
+            "list_book_ids: {} books, {} rows sent; search and sort {} ms, rows {} ms, JSON {:.2} MB in {} ms",
+            list.ids.len(),
+            list.changed.len(),
+            searched.as_millis(),
+            built.as_millis(),
+            bytes as f64 / 1e6,
+            t.elapsed().as_millis()
+        ));
+    }
     Ok(list)
 }
 

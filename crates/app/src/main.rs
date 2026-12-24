@@ -15,6 +15,7 @@ mod reading;
 mod reading_log;
 mod server;
 mod themes;
+mod timing;
 mod updates;
 mod window;
 
@@ -111,6 +112,8 @@ impl AppState {
 }
 
 fn main() {
+    timing::launched();
+
     // GTK names the window after the program (Wayland app_id, X11 WM_CLASS), and desktops find
     // its icon through the desktop entry of that name. The bundles ship "Magnitide.desktop",
     // after productName, so the window takes that name rather than the binary's "magnitide".
@@ -192,6 +195,9 @@ fn main() {
             commands::import_calibre_into_library,
             commands::list_books,
             commands::list_book_ids,
+            timing::timing_enabled,
+            timing::log_timing,
+            timing::startup_library,
             custom::custom_fields,
             custom::add_custom_field,
             custom::update_custom_field,
