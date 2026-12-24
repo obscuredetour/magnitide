@@ -1,8 +1,8 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use calibre_compat::locate;
@@ -82,7 +82,15 @@ pub async fn open_library(app: AppHandle, state: State<'_, AppState>, path: Opti
             on_network_share: magnitide_core::fsinfo::is_network_filesystem(&root),
         };
         Ok((
-            Loaded { root, name: info.name.clone(), kind, catalog, native, thumb_dir: thumbs_root.join(cache_key) },
+            Loaded {
+                root,
+                name: info.name.clone(),
+                kind,
+                catalog,
+                native,
+                thumb_dir: thumbs_root.join(cache_key),
+                row_hashes: OnceLock::new(),
+            },
             info,
         ))
     })
@@ -806,9 +814,9 @@ pub async fn import_calibre_into_library(
     .await
 }
 
-/// One book in the grid or table. Flat and display-ready, because every
-/// search sends the whole result set across IPC.
-#[derive(Serialize, TS)]
+/// One book in the grid or table. Flat and display-ready: the view holds one
+/// for every book it has listed (see `SentRows`).
+#[derive(Hash, Serialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct BookRow {
@@ -873,22 +881,20 @@ fn raw_value(v: &CustomValue) -> String {
     }
 }
 
-/// Books matching `query`, sorted by `sort` (in `dir`, or the key's natural
+/// The books matching `query`, sorted by `sort` (in `dir`, or the key's natural
 /// direction when omitted), or by the custom field `field` ("pages") if given.
-#[tauri::command]
-pub async fn list_books(
-    state: State<'_, AppState>,
-    query: String,
+fn matching<'a>(
+    lib: &'a Loaded,
+    query: &str,
     sort: SortKey,
     dir: Option<SortDir>,
-    field: Option<String>,
-) -> CmdResult<Vec<BookRow>> {
-    let lib = state.current().ok_or("No library is open")?;
+    field: Option<&str>,
+) -> CmdResult<Vec<&'a Book>> {
     let query = query.trim();
     let query = (!query.is_empty()).then(|| Query::parse(query)).transpose().map_err(|e| e.to_string())?;
     let mut books: Vec<&Book> =
         lib.catalog.books.iter().filter(|b| query.as_ref().is_none_or(|q| q.matches(b))).collect();
-    let column = field.as_deref().and_then(|f| lib.catalog.custom_columns.iter().find(|c| c.label == f));
+    let column = field.and_then(|f| lib.catalog.custom_columns.iter().find(|c| c.label == f));
     match column {
         Some(c) => {
             // Text A→Z; numbers, dates, ratings and yes first, highest first.
@@ -899,7 +905,109 @@ pub async fn list_books(
         }
         None => sort_books(&mut books, sort, dir.unwrap_or(sort.natural_dir())),
     }
-    Ok(books.into_iter().map(BookRow::from).collect())
+    Ok(books)
+}
+
+/// Books matching `query`, as whole rows: for the small lists dialogs ask for.
+/// The library view asks with `list_book_ids`, which doesn't send every row every time.
+#[tauri::command]
+pub async fn list_books(
+    state: State<'_, AppState>,
+    query: String,
+    sort: SortKey,
+    dir: Option<SortDir>,
+    field: Option<String>,
+) -> CmdResult<Vec<BookRow>> {
+    let lib = state.current().ok_or("No library is open")?;
+    Ok(matching(&lib, &query, sort, dir, field.as_deref())?.into_iter().map(BookRow::from).collect())
+}
+
+/// The rows the library view already holds: each book's row as last sent, by
+/// its hash, for the library at `root`. Rows are large (16 MB of JSON for 50,000
+/// books), so a search or a sort sends the order and only the rows that are new
+/// or have changed since.
+#[derive(Default)]
+pub struct SentRows {
+    root: PathBuf,
+    hashes: HashMap<i64, u64>,
+}
+
+/// A search's result for the library view.
+#[derive(Serialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct BookList {
+    /// The matching books, in order.
+    ids: Vec<i64>,
+    /// Their rows, for those the view doesn't hold yet or holds an older copy of.
+    changed: Vec<BookRow>,
+}
+
+impl SentRows {
+    /// The rows of `books` the view lacks or holds an older copy of, which it
+    /// holds from now on. `hashes` are the catalog's rows as they are now;
+    /// `built` has rows already made, to save making them again.
+    fn changed(
+        &mut self,
+        root: &Path,
+        reset: bool,
+        books: &[&Book],
+        hashes: &HashMap<i64, u64>,
+        mut built: HashMap<i64, BookRow>,
+    ) -> Vec<BookRow> {
+        if reset || self.root != root {
+            *self = SentRows { root: root.to_path_buf(), hashes: HashMap::new() };
+        }
+        let mut changed = Vec::new();
+        for b in books {
+            let hash = hashes.get(&b.id).copied().unwrap_or_default();
+            if self.hashes.insert(b.id, hash) != Some(hash) {
+                changed.push(built.remove(&b.id).unwrap_or_else(|| BookRow::from(*b)));
+            }
+        }
+        changed
+    }
+}
+
+/// Each book's row and its hash.
+fn hash_rows(books: &[Book]) -> (HashMap<i64, u64>, HashMap<i64, BookRow>) {
+    let rows: HashMap<i64, BookRow> = books.iter().map(|b| (b.id, BookRow::from(b))).collect();
+    let hashes = rows
+        .iter()
+        .map(|(id, row)| {
+            let mut h = DefaultHasher::new();
+            row.hash(&mut h);
+            (*id, h.finish())
+        })
+        .collect();
+    (hashes, rows)
+}
+
+/// Books matching `query`, in order, with the rows the view lacks (see
+/// `SentRows`). `reset` says the view holds no rows: it has just started, or
+/// has changed library.
+#[tauri::command]
+pub async fn list_book_ids(
+    state: State<'_, AppState>,
+    query: String,
+    sort: SortKey,
+    dir: Option<SortDir>,
+    field: Option<String>,
+    reset: bool,
+) -> CmdResult<BookList> {
+    let lib = state.current().ok_or("No library is open")?;
+    let books = matching(&lib, &query, sort, dir, field.as_deref())?;
+
+    // The first listing of a catalog hashes every row, and sends the rows it made for that.
+    let mut built = HashMap::new();
+    let hashes = lib.row_hashes.get_or_init(|| {
+        let (hashes, rows) = hash_rows(&lib.catalog.books);
+        built = rows;
+        hashes
+    });
+    let changed = state.sent.lock().unwrap_or_else(|e| e.into_inner()).changed(&lib.root, reset, &books, hashes, built);
+    let list = BookList { ids: books.iter().map(|b| b.id).collect(), changed };
+    Ok(list)
 }
 
 /// These books' list rows, in the order asked (unknown ids are skipped).
@@ -1191,6 +1299,35 @@ fn links(catalog: &magnitide_catalog::Catalog, ids: &[i64]) -> Vec<BookLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sends_only_rows_the_view_lacks() {
+        let book = |id, title: &str| Book { id, title: title.into(), ..Default::default() };
+        let ids = |rows: Vec<BookRow>| rows.iter().map(|r| r.id).collect::<Vec<_>>();
+        let root = Path::new("/library");
+        let mut sent = SentRows::default();
+
+        let catalog = vec![book(1, "A"), book(2, "B"), book(3, "C")];
+        let (hashes, built) = hash_rows(&catalog);
+        // A search shows two books: both are sent, once.
+        let shown = [&catalog[1], &catalog[0]];
+        assert_eq!(ids(sent.changed(root, false, &shown, &hashes, built)), [2, 1]);
+        assert!(sent.changed(root, false, &shown, &hashes, HashMap::new()).is_empty());
+        // Clearing it shows the third, which is the only row still to send.
+        let all: Vec<&Book> = catalog.iter().collect();
+        assert_eq!(ids(sent.changed(root, false, &all, &hashes, HashMap::new())), [3]);
+
+        // An edit: only that book's row goes again, with its new title.
+        let edited = vec![book(1, "A"), book(2, "B, Revised"), book(3, "C")];
+        let (hashes, _) = hash_rows(&edited);
+        let all: Vec<&Book> = edited.iter().collect();
+        let rows = sent.changed(root, false, &all, &hashes, HashMap::new());
+        assert_eq!(rows.iter().map(|r| (r.id, r.title.as_str())).collect::<Vec<_>>(), [(2, "B, Revised")]);
+
+        // A view that has started again, or another library, gets everything.
+        assert_eq!(ids(sent.changed(root, true, &all, &hashes, HashMap::new())), [1, 2, 3]);
+        assert_eq!(ids(sent.changed(Path::new("/other"), false, &all, &hashes, HashMap::new())), [1, 2, 3]);
+    }
 
     #[test]
     fn orders_formats_by_readability() {

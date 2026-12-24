@@ -153,12 +153,47 @@ function rememberLibrary(info: LibraryInfo): void {
 
 let refreshSeq = 0;
 
+/**
+ * Every row the backend has sent for the open library, by book id. A search
+ * or a sort answers with ids and only the rows that are new or have changed
+ * (`api.listBookIds`), so the list is put together from these.
+ */
+const rows = new Map<number, BookRow>();
+/** The library `rows` belongs to. */
+let rowsOf: string | null = null;
+/** Listing calls run one at a time, so each one's rows land before the next asks what's missing. */
+let listing: Promise<unknown> = Promise.resolve();
+
+/** The books matching the current search, in order; null if a newer refresh has replaced `seq`. */
+async function listRows(seq: number): Promise<BookRow[] | null> {
+  const path = library()?.path ?? null;
+  if (path !== rowsOf) {
+    rows.clear();
+    rowsOf = path;
+  }
+  const list = await api.listBookIds(query(), sort(), sortDir(), sortField(), rows.size === 0);
+  // Kept even when this answer is stale: the backend won't send these rows again.
+  if (path === rowsOf) for (const row of list.changed) rows.set(row.id, row);
+  if (seq !== refreshSeq || path !== rowsOf) return null;
+  const missing = list.ids.filter((id) => !rows.has(id));
+  if (missing.length) for (const row of await api.bookRows(missing)) rows.set(row.id, row);
+  if (seq !== refreshSeq || path !== rowsOf) return null;
+  const result: BookRow[] = [];
+  for (const id of list.ids) {
+    const row = rows.get(id);
+    if (row) result.push(row);
+  }
+  return result;
+}
+
 /** Re-run the current search and sort. Stale responses are dropped. */
 export async function refresh(): Promise<void> {
   const seq = ++refreshSeq;
   try {
-    const result = await api.listBooks(query(), sort(), sortDir(), sortField());
-    if (seq !== refreshSeq) return;
+    const call = listing.then(() => (seq === refreshSeq ? listRows(seq) : null));
+    listing = call.catch(() => undefined);
+    const result = await call;
+    if (!result || seq !== refreshSeq) return;
     batch(() => {
       setItems(result);
       setQueryError(null);
