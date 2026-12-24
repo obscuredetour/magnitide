@@ -33,7 +33,21 @@ pub mod kobo;
 pub mod koreader;
 
 /// The store's schema version (`PRAGMA user_version`).
-const SCHEMA: i64 = 3;
+const SCHEMA: i64 = 4;
+
+/// The start of 2007 (UTC), before any of these readers existed. A session
+/// from earlier was timed by a clock that hadn't been set: a new device
+/// starts at its firmware's date until it first goes online.
+pub const EARLIEST: i64 = 1_167_609_600;
+
+/// Leave out what an unset clock timed (see [`EARLIEST`]): it's reading, but
+/// not from when it says, and a year 2000 in the log helps no one.
+pub fn without_unset_clock(books: Vec<(Document, Vec<NewSession>)>) -> Vec<(Document, Vec<NewSession>)> {
+    books
+        .into_iter()
+        .map(|(document, sessions)| (document, sessions.into_iter().filter(|s| s.started >= EARLIEST).collect()))
+        .collect()
+}
 
 /// What recorded a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -213,6 +227,17 @@ impl ReadingLog {
                  PRAGMA user_version = 3;
                  COMMIT;",
             )?;
+        }
+        if version < 4 {
+            // Sessions an unset clock timed are no longer taken in (see
+            // EARLIEST): out with the ones that were, and books left with none.
+            conn.execute_batch(&format!(
+                "BEGIN;
+                 DELETE FROM sessions WHERE started < {EARLIEST};
+                 DELETE FROM documents WHERE id NOT IN (SELECT document_id FROM sessions);
+                 PRAGMA user_version = 4;
+                 COMMIT;"
+            ))?;
         }
         Ok(Self { conn })
     }
@@ -520,6 +545,26 @@ mod tests {
     }
 
     #[test]
+    fn an_unset_clock_is_left_out() {
+        // A tablet's first minutes, before its clock was set (August 2000), then October 2026.
+        let (then, now) = (966_640_621, 1_792_857_308);
+        let books = vec![
+            (doc(None, "Quickstart Guide", ""), vec![sitting(then, then + 60)]),
+            (
+                doc(Some("abc"), "Invincible #1", "Robert Kirkman"),
+                vec![sitting(then + 100, then + 140), sitting(now, now + 300)],
+            ),
+        ];
+        let kept = without_unset_clock(books);
+        assert!(kept[0].1.is_empty());
+        assert_eq!(kept[1].1.iter().map(|s| s.started).collect::<Vec<_>>(), vec![now]);
+        // A book left with nothing isn't logged at all.
+        let mut log = ReadingLog::in_memory().unwrap();
+        assert_eq!(log.import(Source::KoReader, None, &kept).unwrap(), LogImport { books: 1, sessions: 1, added: 1 });
+        assert_eq!(log.documents().unwrap().len(), 1);
+    }
+
+    #[test]
     fn importing_again_changes_nothing_and_a_longer_sitting_replaces_itself() {
         let mut log = ReadingLog::in_memory().unwrap();
         let dune = doc(Some("abc"), "Dune", "Frank Herbert");
@@ -589,11 +634,23 @@ mod tests {
              PRAGMA user_version = 1;",
         )
         .unwrap();
-        conn.execute("INSERT INTO documents (fingerprint, title, authors) VALUES ('abc', 'Dune', '')", []).unwrap();
+        // Dune, read in 2026 and (its reader's clock unset) in 2000; a guide read only then.
+        conn.execute_batch(
+            "INSERT INTO documents (id, fingerprint, title, authors) VALUES (1, 'abc', 'Dune', ''), (2, '', 'Guide', '');
+             INSERT INTO sessions (document_id, source, started, ended, active_secs, pages) VALUES
+               (1, 'koreader', 1792857308, 1792857608, 300, 3),
+               (1, 'koreader', 966640721, 966640761, 40, 1),
+               (2, 'koreader', 966640621, 966640681, 60, 6);",
+        )
+        .unwrap();
         drop(conn);
         let log = ReadingLog::open(&path).unwrap();
-        let dune = &log.documents().unwrap()[0].document;
-        assert_eq!((dune.percent, dune.left_secs), (None, None));
+        let documents = log.documents().unwrap();
+        assert_eq!(documents.len(), 1, "a book read only by an unset clock goes");
+        let dune = &documents[0].document;
+        assert_eq!((dune.title.as_str(), dune.percent, dune.left_secs), ("Dune", None, None));
+        // And so do sessions that clock timed.
+        assert_eq!(log.sessions().unwrap().iter().map(|s| s.started).collect::<Vec<_>>(), vec![1_792_857_308]);
     }
 
     #[test]
