@@ -106,7 +106,8 @@ export function DetailsPanel(props: Props) {
         widthFlags(el, { wide: 416 });
         besideToolbar(el);
       }}
-      class="group/details relative isolate flex-none animate-slide-in border-l border-line select-text max-[760px]:absolute max-[760px]:inset-y-0 max-[760px]:right-0 max-[760px]:w-[min(28rem,100%-2rem)]! max-[760px]:max-w-full! max-[760px]:shadow-lift"
+      class="group/details relative isolate flex-none animate-slide-in border-l border-line select-text max-[760px]:absolute max-[760px]:inset-y-0 max-[760px]:right-0 max-[760px]:z-5 max-[760px]:w-[min(28rem,100%-2rem)]! max-[760px]:max-w-full! max-[760px]:shadow-lift"
+      // Over the list in a narrow window, it's above the table's sticky header (z-2) too.
       // The list keeps at least 320px beside it.
       style={{
         width: `${detailsWidth()}px`,
