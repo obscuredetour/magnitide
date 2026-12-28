@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
-use super::{Document, NewSession, Snapshot, columns, on_device};
+use super::{Document, Mark, NewSession, Snapshot, columns, on_device};
 use crate::error::{Error, Result};
 use crate::fingerprint::partial_md5;
 
@@ -59,6 +59,50 @@ pub fn read(path: &Path, device: Option<&Path>) -> Result<Vec<(Document, Vec<New
     let result = read_from(&conn, device);
     drop(conn);
     result
+}
+
+/// Where books were each time they were closed, from the database at
+/// `path`: what gives its sittings (and Kobalt's, which reads inside
+/// Kobo's software and reports the same way) how far the book was, with
+/// [`super::ReadingLog::mark`].
+///
+/// Kobo notes each closing for its own reports (`AnalyticsEvents`, a
+/// `LeaveContent` with the book's title, its percent and the pages turned)
+/// and forgets them once they're sent, so this is only the latest stretch:
+/// none at all is ordinary, and so is a database without the table.
+pub fn marks(path: &Path) -> Result<Vec<Mark>> {
+    let copy = Snapshot::of(path)?;
+    let conn = Connection::open(&copy.file)?;
+    let have = columns(&conn, "AnalyticsEvents").unwrap_or_default();
+    if !["Type", "Timestamp", "Attributes", "Metrics"].iter().all(|c| have.contains(*c)) {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT json_extract(Attributes, '$.title'), CAST(strftime('%s', Timestamp) AS INTEGER),
+                CAST(json_extract(Attributes, '$.progress') AS REAL),
+                CASE WHEN json_valid(Metrics) THEN CAST(json_extract(Metrics, '$.PagesTurned') AS INTEGER) END
+         FROM AnalyticsEvents
+         WHERE Type = 'LeaveContent' AND json_valid(Attributes)
+           AND json_extract(Attributes, '$.progress') IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            r.get::<_, Option<f64>>(2)?,
+            r.get::<_, Option<i64>>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (Some(title), Some(at), Some(percent), pages) = row? else { continue };
+        if title.trim().is_empty() || !(0.0..=100.0).contains(&percent) {
+            continue;
+        }
+        let pages = pages.unwrap_or(0).clamp(0, 100_000) as u32;
+        out.push(Mark { title, at, progress: percent / 100.0, pages });
+    }
+    Ok(out)
 }
 
 fn unrecognised(why: &str) -> Error {
@@ -350,6 +394,77 @@ mod tests {
         // Kobo's own "to go", for the one still being read.
         assert_eq!((dune.left_secs, omens.left_secs), (Some(32_515), None));
         assert_eq!(authors("Clark, Tracy"), ["Clark, Tracy"]);
+    }
+
+    #[test]
+    fn a_sitting_ends_where_kobo_noted_the_book_was_closed() {
+        use crate::readlog::{ReadingLog, Source};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("KoboReader.sqlite");
+        database(&db, &[("store-book", "Dune", "Frank Herbert", &[1_000, 9_000], &[1_600, 9_900])]);
+        // No such table (an older Kobo, or a backup without it): nothing to say.
+        assert_eq!(marks(&db).unwrap(), []);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE AnalyticsEvents (Id TEXT, Type TEXT, Timestamp TEXT, Attributes TEXT, Metrics TEXT);",
+        )
+        .unwrap();
+        let event = |kind: &str, at: i64, title: &str, percent: &str, pages: i64| {
+            conn.execute(
+                "INSERT INTO AnalyticsEvents VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%SZ', ?3, 'unixepoch'), ?4, ?5)",
+                (
+                    format!("{kind}{at}"),
+                    kind,
+                    at,
+                    format!(r#"{{"title": "{title}","author": "Frank Herbert","progress": "{percent}"}}"#),
+                    format!(r#"{{"PagesTurned": {pages},"SecondsRead": 600}}"#),
+                ),
+            )
+            .unwrap();
+        };
+        // What an opening says of the progress isn't to be trusted, and isn't read.
+        event("OpenContent", 1_000, "Dune", "50", 0);
+        event("LeaveContent", 1_604, "Dune", "5", 18);
+        event("LeaveContent", 9_903, "dune ", "12", 30);
+        // A book with no sitting in the log, and a closing with nothing to say.
+        event("LeaveContent", 3_000, "Solaris", "40", 9);
+        conn.execute(
+            "INSERT INTO AnalyticsEvents VALUES ('x', 'LeaveContent', '2026-01-01T00:00:00Z', 'nope', '')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(marks(&db).unwrap().len(), 3);
+
+        let mut log = ReadingLog::open(&tmp.path().join("log.sqlite")).unwrap();
+        log.import(Source::Kobo, None, &read(&db, None).unwrap()).unwrap();
+        assert_eq!(log.mark(&marks(&db).unwrap()).unwrap(), 2);
+        let told = |log: &ReadingLog| -> Vec<(Source, Option<f64>, Option<f64>, u32)> {
+            log.sessions().unwrap().iter().map(|s| (s.source, s.start_progress, s.end_progress, s.pages)).collect()
+        };
+        // The second sitting began where the first was left.
+        assert_eq!(told(&log), [(Source::Kobo, None, Some(0.05), 18), (Source::Kobo, Some(0.05), Some(0.12), 30)]);
+
+        // Kobo has sent its notes off and forgotten them: what was learned stays.
+        Connection::open(&db).unwrap().execute("DELETE FROM AnalyticsEvents", []).unwrap();
+        log.import(Source::Kobo, None, &read(&db, None).unwrap()).unwrap();
+        assert_eq!(log.mark(&marks(&db).unwrap()).unwrap(), 0);
+        assert_eq!(told(&log)[1], (Source::Kobo, Some(0.05), Some(0.12), 30));
+
+        // Kobalt's own account of the second sitting takes its place, and keeps what Kobo knew of it.
+        let (dune, _) = read(&db, None).unwrap().remove(0);
+        let kobalts = NewSession {
+            id: Some("k-1".into()),
+            started: 9_010,
+            ended: 9_890,
+            active_secs: 700,
+            pages: 0,
+            start_progress: None,
+            end_progress: None,
+        };
+        log.import(Source::Kobalt, None, &[(dune, vec![kobalts])]).unwrap();
+        assert_eq!(told(&log), [(Source::Kobo, None, Some(0.05), 18), (Source::Kobalt, Some(0.05), Some(0.12), 30)]);
     }
 
     #[test]
