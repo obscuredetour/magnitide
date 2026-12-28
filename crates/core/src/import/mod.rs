@@ -7,5 +7,6 @@ pub(crate) mod store;
 
 pub use calibre::{ImportReport, Progress, import_calibre, import_calibre_into};
 pub use files::{
-    AddFilter, AddProgress, AddReport, DOCUMENT_FORMATS, DropScan, add_files, add_files_filtered, add_files_with, scan,
+    AddFilter, AddProgress, AddReport, BookAdded, DOCUMENT_FORMATS, DropScan, add_book_files, add_files,
+    add_files_filtered, add_files_with, find_book, scan,
 };

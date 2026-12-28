@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
 magnitide-catalog = { path = "../catalog" }
 magnitide-core = { path = "../core" }
 magnitide-sources = { path = "../sources" }

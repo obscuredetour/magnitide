@@ -1,0 +1,21 @@
+# Reading progress from Magnitide's reading log to Pagebound, as a Magnitide
+# library action. Its own workspace. What to send and the requests' bodies
+# are in src/plan.rs and tested natively (`cargo test` here).
+[package]
+name = "pagebound-sync"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+magnitide-plugin-sdk = { path = "../../crates/plugin-sdk" }
+serde_json = "1"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+strip = true

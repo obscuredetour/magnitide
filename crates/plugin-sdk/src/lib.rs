@@ -52,6 +52,8 @@ pub mod import_hook_bindings {
         with: {
             "magnitide:plugin/log@0.1.0": crate::bindings::magnitide::plugin::log,
             "magnitide:plugin/http@0.1.0": crate::bindings::magnitide::plugin::http,
+            "magnitide:plugin/settings@0.1.0": crate::bindings::magnitide::plugin::settings,
+            "magnitide:plugin/secrets@0.1.0": crate::bindings::magnitide::plugin::secrets,
         },
     });
 }
@@ -68,6 +70,8 @@ pub mod file_metadata_bindings {
             "magnitide:plugin/types@0.1.0": crate::bindings::magnitide::plugin::types,
             "magnitide:plugin/log@0.1.0": crate::bindings::magnitide::plugin::log,
             "magnitide:plugin/http@0.1.0": crate::bindings::magnitide::plugin::http,
+            "magnitide:plugin/settings@0.1.0": crate::bindings::magnitide::plugin::settings,
+            "magnitide:plugin/secrets@0.1.0": crate::bindings::magnitide::plugin::secrets,
         },
     });
 }
@@ -84,6 +88,8 @@ pub mod library_action_bindings {
             "magnitide:plugin/types@0.1.0": crate::bindings::magnitide::plugin::types,
             "magnitide:plugin/log@0.1.0": crate::bindings::magnitide::plugin::log,
             "magnitide:plugin/http@0.1.0": crate::bindings::magnitide::plugin::http,
+            "magnitide:plugin/settings@0.1.0": crate::bindings::magnitide::plugin::settings,
+            "magnitide:plugin/secrets@0.1.0": crate::bindings::magnitide::plugin::secrets,
         },
     });
 }
@@ -134,18 +140,81 @@ pub mod prelude {
         self, Guest as LibraryAction, MenuItem,
     };
     pub use crate::library_action_bindings::magnitide::plugin::library::{
-        self, Book, BookEdit, CustomEdit, CustomField, CustomValue, FieldValue, SeriesValue,
+        self, AddOutcome, AddedBook, Book, BookEdit, CustomEdit, CustomField, CustomValue, FieldValue, IfExists,
+        SeriesValue,
     };
-    pub use crate::{http, log, ui};
+    pub use crate::ui::SelectItem;
+    pub use crate::{files, http, log, reading, secrets, settings, ui};
 }
 
 /// What the user sees of a running library action: progress, and questions.
 pub mod ui {
-    pub use crate::library_action_bindings::magnitide::plugin::ui::{ask, ask_text, progress, status};
+    pub use crate::library_action_bindings::magnitide::plugin::ui::{
+        SelectItem, ask, ask_secret, ask_text, progress, select, status,
+    };
 
     /// A yes-or-no question; false when dismissed.
     pub fn confirm(question: &str) -> bool {
         ask(question, &["Yes".to_owned(), "No".to_owned()]) == Some(0)
+    }
+
+    /// A row to pick, with a title alone; set the rest on what it returns.
+    pub fn item(title: impl Into<String>) -> SelectItem {
+        SelectItem {
+            title: title.into(),
+            subtitle: String::new(),
+            note: String::new(),
+            selected: false,
+            disabled_reason: None,
+        }
+    }
+}
+
+/// What the plugin remembers between calls: text by key. Not for secrets.
+pub mod settings {
+    pub use crate::bindings::magnitide::plugin::settings::{get, keys, remove, set};
+}
+
+/// Secrets the plugin keeps between calls, in the system keychain: a
+/// sign-in's token, an API key. An error where there's no keychain.
+pub mod secrets {
+    pub use crate::bindings::magnitide::plugin::secrets::{get, remove, set};
+}
+
+/// The reading log: when books were read and for how long (the
+/// `reading-log` capability; library actions only).
+pub mod reading {
+    pub use crate::library_action_bindings::magnitide::plugin::reading::{
+        LoggedBook, Session, books, sessions, utc_offset,
+    };
+
+    /// The day a moment falls on for the user, as days since 1970-01-01 in
+    /// their own time, with the day starting `day_starts_secs` after
+    /// midnight (4 × 3600 puts reading past midnight on the day before).
+    pub fn local_day(at: i64, day_starts_secs: i64) -> i64 {
+        (at + i64::from(utc_offset(at)) - day_starts_secs).div_euclid(86_400)
+    }
+}
+
+/// Folders on the computer the user gave the plugin, to read (the
+/// `user-files` capability; library actions only).
+pub mod files {
+    pub use crate::library_action_bindings::magnitide::plugin::files::{
+        Entry, folders, list_folder, open, pick_folder, read,
+    };
+
+    /// A whole file's bytes, read in pieces.
+    pub fn read_all(path: &str) -> Result<Vec<u8>, String> {
+        const PIECE: u64 = 8 * 1024 * 1024;
+        let mut all = Vec::new();
+        loop {
+            let piece = read(path, all.len() as u64, PIECE)?;
+            let last = (piece.len() as u64) < PIECE;
+            all.extend(piece);
+            if last {
+                return Ok(all);
+            }
+        }
     }
 }
 

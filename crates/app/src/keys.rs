@@ -177,6 +177,16 @@ impl Secrets {
     pub fn save<T: SecretFile>(&self, path: &Path, settings: &T) -> Result<(), String> {
         self.inner().save(path, settings)
     }
+
+    /// The keychain itself, for secrets with no settings file to fall back
+    /// to (plugins'): an error saying why when none is reachable.
+    pub fn keychain(&self) -> Result<&dyn KeyStore, String> {
+        let inner = self.inner();
+        match &inner.store {
+            Some(store) => Ok(&**store),
+            None => Err(inner.storage.fallback.clone().unwrap_or_else(|| "No system keychain was reachable.".into())),
+        }
+    }
 }
 
 struct Inner {

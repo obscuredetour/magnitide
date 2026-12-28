@@ -1,4 +1,14 @@
-import { createResource, createSignal, For, type JSX, Match, type ParentProps, Show, Switch } from 'solid-js';
+import {
+  createEffect,
+  createResource,
+  createSignal,
+  For,
+  type JSX,
+  Match,
+  type ParentProps,
+  Show,
+  Switch,
+} from 'solid-js';
 import type { Component } from 'solid-js';
 import type { LucideProps } from 'lucide-solid';
 import Blocks from 'lucide-solid/icons/blocks';
@@ -11,6 +21,7 @@ import {
   type NativeCapability,
   type NativeKind,
   type NativePlugin,
+  type NativeTrigger,
   type PluginHostChoice,
   type PluginKind,
   type PluginsStatus,
@@ -51,6 +62,13 @@ const NATIVE_CAPABILITIES: Record<NativeCapability, string> = {
   network: 'uses the network',
   'write-library': 'edits books',
   'read-files': 'reads book files',
+  'user-files': 'reads folders you choose',
+  'reading-log': 'reads your reading log',
+};
+
+/** When a plugin runs by itself, as Settings says it. */
+const NATIVE_TRIGGERS: Record<NativeTrigger, string> = {
+  'reading-log-changed': 'when the reading log gains reading',
 };
 
 const PLUGIN_KINDS: Record<PluginKind, string> = {
@@ -292,7 +310,10 @@ function NativePlugins(props: {
   const remove = async (p: NativePlugin) => {
     const ok = await confirm({
       title: `Remove ${p.manifest.name}?`,
-      message: () => 'The plugin is deleted from Magnitide.',
+      message: () =>
+        p.secrets.length
+          ? 'The plugin is deleted from Magnitide, with what it keeps in the system keychain.'
+          : 'The plugin is deleted from Magnitide.',
       confirm: 'Remove',
       danger: true,
     });
@@ -311,6 +332,43 @@ function NativePlugins(props: {
     p.manifest.capabilities.length
       ? p.manifest.capabilities.map((c) => NATIVE_CAPABILITIES[c]).join(', ')
       : 'works on its own, without the network';
+
+  // How many settings each plugin has kept, by name (what it remembers between runs).
+  const [kept, setKept] = createSignal<Record<string, number>>({});
+  createEffect(() => {
+    for (const p of props.plugins) {
+      const name = p.manifest.name;
+      void api.nativePluginSettings(name).then(
+        (keys) => setKept((k) => ({ ...k, [name]: keys.length })),
+        () => {},
+      );
+    }
+  });
+
+  const signOut = async (p: NativePlugin) => {
+    const ok = await confirm({
+      title: `Delete what ${p.manifest.name} keeps in the keychain?`,
+      message: () => 'Its saved sign-in or keys are deleted. It will ask for them again when it needs them.',
+      confirm: 'Delete',
+      danger: true,
+    });
+    if (ok) void run(() => api.clearNativePluginSecrets(p.manifest.name));
+  };
+
+  const forget = async (p: NativePlugin) => {
+    const name = p.manifest.name;
+    const ok = await confirm({
+      title: `Forget what ${name} remembers?`,
+      message: () => 'Its saved settings are cleared. It will ask again the next time it runs.',
+      confirm: 'Forget',
+      danger: true,
+    });
+    if (!ok) return;
+    api.clearNativePluginSettings(name).then(
+      () => setKept((k) => ({ ...k, [name]: 0 })),
+      (err) => toast(errorMessage(err), { error: true }),
+    );
+  };
 
   return (
     <Column
@@ -358,6 +416,50 @@ function NativePlugins(props: {
                       <Show when={p.manifest.author}> · by {p.manifest.author}</Show> · {capabilities(p)}
                     </p>
                     <For each={nativeHandlesLines(p)}>{(line) => <p>{line}</p>}</For>
+                    <For each={p.folders}>
+                      {(folder) => (
+                        <p class="flex items-baseline gap-2">
+                          <span class="min-w-0 truncate select-text" title={folder}>
+                            May read {folder}
+                          </span>
+                          <button
+                            class="shrink-0 text-accent hover:underline"
+                            onClick={() => void run(() => api.revokeNativePluginFolder(p.manifest.name, folder))}
+                          >
+                            Remove
+                          </button>
+                        </p>
+                      )}
+                    </For>
+                    <For each={Object.entries(p.manifest.triggers) as [NativeTrigger, string][]}>
+                      {([trigger, id]) => (
+                        <p>
+                          Runs {p.handles.menu.find((m) => m.id === id)?.text ?? id} by itself{' '}
+                          {NATIVE_TRIGGERS[trigger]}
+                        </p>
+                      )}
+                    </For>
+                    <Show when={p.secrets.length}>
+                      <p class="flex items-baseline gap-2">
+                        <span>
+                          Keeps {p.secrets.length === 1 ? '1 secret' : `${p.secrets.length} secrets`} in the system
+                          keychain
+                        </span>
+                        <button class="shrink-0 text-accent hover:underline" onClick={() => void signOut(p)}>
+                          Delete
+                        </button>
+                      </p>
+                    </Show>
+                    <Show when={kept()[p.manifest.name]}>
+                      {(n) => (
+                        <p class="flex items-baseline gap-2">
+                          <span>Remembers {n() === 1 ? '1 setting' : `${n()} settings`}</span>
+                          <button class="shrink-0 text-accent hover:underline" onClick={() => void forget(p)}>
+                            Forget
+                          </button>
+                        </p>
+                      )}
+                    </Show>
                     <Show when={props.errors[p.manifest.name]}>
                       {(error) => <p class="text-danger select-text">Last error: {error()}</p>}
                     </Show>

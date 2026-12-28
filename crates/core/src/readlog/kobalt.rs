@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
+use super::position::BookText;
 use super::{Document, NewSession, Snapshot, columns, on_device};
 use crate::error::{Error, Result};
 use crate::fingerprint::partial_md5;
@@ -83,7 +84,16 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
     struct Book {
         document: Document,
         sessions: Vec<NewSession>,
+        /// The book's text, measured, when its file is at hand: what turns
+        /// the places Kobalt notes into how far through the book they are.
+        text: Option<BookText>,
     }
+    // Where a sitting started and ended, where this Kobalt notes it.
+    let places = if have.contains("start_position") && have.contains("end_position") {
+        "start_position, end_position"
+    } else {
+        "NULL, NULL"
+    };
     let mut books: BTreeMap<String, Book> = BTreeMap::new();
     // How far through each book it is, where this Kobalt keeps that.
     let state = columns(conn, "book_state")?;
@@ -94,7 +104,7 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
         "NULL"
     };
     let mut stmt = conn.prepare(&format!(
-        "SELECT id, book, source_key, title, author, started, observed, active_ms, {percent}
+        "SELECT id, book, source_key, title, author, started, observed, active_ms, {percent}, {places}
          FROM reading_sessions s ORDER BY started",
     ))?;
     let rows = stmt.query_map([], |r| {
@@ -108,19 +118,25 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
             r.get::<_, i64>(6)?,
             r.get::<_, i64>(7)?,
             r.get::<_, Option<f64>>(8).unwrap_or(None),
+            r.get::<_, Option<String>>(9).unwrap_or(None),
+            r.get::<_, Option<String>>(10).unwrap_or(None),
         ))
     })?;
     for row in rows {
-        let (id, book, source_key, title, author, started_ms, observed_ms, active_ms, percent) = row?;
-        let entry = books.entry(book).or_insert_with(|| Book {
-            document: Document {
-                fingerprint: device.and_then(|root| on_device(root, &source_key)).and_then(|f| partial_md5(&f).ok()),
-                title: String::new(),
-                authors: Vec::new(),
-                percent: percent.filter(|p| (0.0..=100.0).contains(p)).map(|p| p.round() as u8),
-                left_secs: None,
-            },
-            sessions: Vec::new(),
+        let (id, book, source_key, title, author, started_ms, observed_ms, active_ms, percent, from, to) = row?;
+        let entry = books.entry(book).or_insert_with(|| {
+            let file = device.and_then(|root| on_device(root, &source_key));
+            Book {
+                document: Document {
+                    fingerprint: file.as_deref().and_then(|f| partial_md5(f).ok()),
+                    title: String::new(),
+                    authors: Vec::new(),
+                    percent: percent.filter(|p| (0.0..=100.0).contains(p)).map(|p| p.round() as u8),
+                    left_secs: None,
+                },
+                sessions: Vec::new(),
+                text: file.as_deref().and_then(BookText::open),
+            }
         });
         // As the book was named when it was last read.
         entry.document.title = title.trim().to_owned();
@@ -131,15 +147,19 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
             continue;
         }
         let started = started_ms / 1000;
+        // Kobalt notes places in the book's file, not how far through it
+        // they are: that's worked out from the file, while it's at hand.
+        let mut through =
+            |place: Option<String>| entry.text.as_mut().zip(place).and_then(|(text, p)| text.progress(&p));
         entry.sessions.push(NewSession {
             id: Some(id),
             started,
             ended: (observed_ms / 1000).max(started),
             active_secs,
-            // Kobalt counts neither pages nor how far through the book a session got.
+            // Kobalt counts no pages.
             pages: 0,
-            start_progress: None,
-            end_progress: None,
+            start_progress: through(from),
+            end_progress: through(to),
         });
     }
     Ok(books.into_values().map(|b| (b.document, b.sessions)).collect())
@@ -245,6 +265,46 @@ mod tests {
         }
         // Away from the device, there's only the title to go by.
         assert!(read(&db, None).unwrap().iter().all(|(d, _)| d.fingerprint.is_none()));
+    }
+
+    #[test]
+    fn the_places_a_sitting_started_and_ended_say_how_far_it_got_while_the_book_is_at_hand() {
+        let tmp = tempfile::tempdir().unwrap();
+        let device = tmp.path().join("KOBOeReader");
+        std::fs::create_dir_all(&device).unwrap();
+        // Three chapters of 100, 300 and 100 letters.
+        crate::readlog::position::tests::make_book(&device.join("book.kepub.epub"));
+        std::fs::write(device.join("notes.epub"), "no book at all").unwrap();
+        let db = tmp.path().join("kobalt.sqlite");
+        database(
+            &db,
+            &[
+                ("{a}", "book.kepub.epub", "A Book", "", 1_000_000, 1_600_000, 300_000),
+                ("{b}", "book.kepub.epub", "A Book", "", 2_000_000, 2_600_000, 300_000),
+                ("{c}", "notes.epub", "Notes", "", 3_000_000, 3_600_000, 300_000),
+            ],
+        );
+        let conn = Connection::open(&db).unwrap();
+        let place = |id: &str, from: &str, to: &str| {
+            conn.execute(
+                "UPDATE reading_sessions SET start_position = ?2, end_position = ?3 WHERE id = ?1",
+                (id, from, to),
+            )
+            .unwrap();
+        };
+        place("{a}", "/body[1]/DocFragment[1]/body[1]/p[1]/text()[1].0", "/body[1]/DocFragment[2]/body[1]/div[1]/p[2]");
+        // A place Kobalt couldn't name leaves that end unknown.
+        place("{b}", "/body[1]/DocFragment[2]/body[1]/div[1]/p[2]", "");
+        place("{c}", "/body[1]/DocFragment[1]/body[1]", "/body[1]/DocFragment[1]/body[1]");
+        drop(conn);
+
+        let got = |device: Option<&Path>| -> Vec<(Option<f64>, Option<f64>)> {
+            let books = read(&db, device).unwrap();
+            books.iter().flat_map(|(_, s)| s.iter().map(|s| (s.start_progress, s.end_progress))).collect()
+        };
+        assert_eq!(got(Some(&device)), [(Some(0.0), Some(0.4)), (Some(0.4), None), (None, None)]);
+        // Away from the device there's no book to measure; what the log already knows stays (see `import`).
+        assert_eq!(got(None), [(None, None); 3]);
     }
 
     #[test]

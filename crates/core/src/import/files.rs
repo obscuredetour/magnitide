@@ -16,11 +16,11 @@ use serde::Serialize;
 
 use super::store::{Cover, add_formats, store_book};
 use crate::custom::{CustomField, FieldValue};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::hooks::{ImportHooks, ImportOutcome, MetadataPlugins, NoHooks};
 use crate::library::{BookId, Library, NewBook};
 use crate::metadata::comic::ComicDetails;
-use crate::metadata::{self, filename::book_stem};
+use crate::metadata::{self, BookMetadata, filename::book_stem};
 use crate::{html, names};
 
 /// Extensions Magnitide accepts as books (lower case). `.kepub.epub` is KEPUB.
@@ -185,116 +185,253 @@ pub fn add_files_filtered(
     }
 
     let total = groups.len();
-    let mut comic_fields = None;
-    let convert_cbr = lib.convert_cbr_on_add()?;
-    let mut work = None;
+    let mut ctx =
+        AddContext { hooks, plugins, extra, convert_cbr: lib.convert_cbr_on_add()?, work: None, comic_fields: None };
     for (done, files) in groups.into_values().enumerate() {
-        // Plugins first (calibre's on_import), on each file; a plugin may
-        // hand back a rewritten file, possibly with another extension.
-        let mut temporary = Vec::new();
-        let files: Vec<(String, PathBuf)> = files
-            .into_iter()
-            .map(|(format, path)| match hooks.on_import(&path, &format) {
-                ImportOutcome::Unchanged => (format, path),
-                ImportOutcome::Replaced { path: new, temporary: tmp } => {
-                    if tmp {
-                        temporary.push(new.clone());
-                    }
-                    let format = format_of_with(&new, &extra).unwrap_or(format);
-                    (format, new)
-                }
-                ImportOutcome::Failed(why) => {
-                    report.warnings.push(format!("{}: {why}; added as it is", path.display()));
-                    (format, path)
-                }
-            })
-            .collect();
-        // CBR comics repacked as CBZ on the way in, when the library asks for that.
-        let files =
-            if convert_cbr { cbr_as_cbz(files, &mut work, &mut temporary, &mut report.warnings) } else { files };
-        let (format, path) = metadata_source(&files);
-        let meta = metadata::read_with(path, format, plugins);
-        let title = meta.title.clone().unwrap_or_else(|| book_stem(path));
-        progress(AddProgress { done, total, title: &title });
-
-        // A comic's authors are its writers (ComicInfo's Writer); its artists keep their own field.
-        let authors: Vec<String> =
-            meta.authors.iter().map(|a| a.name.trim().to_owned()).filter(|a| !a.is_empty()).collect();
-        // The same book (title and first author) already here: add only the
-        // formats it doesn't have yet.
-        if let Some((existing, have)) = existing_book(lib, &title, authors.first().map(String::as_str))? {
-            let missing: Vec<(String, PathBuf)> = files.iter().filter(|(f, _)| !have.contains(f)).cloned().collect();
-            if missing.is_empty() {
-                report.duplicates.push(format!("“{title}” is already in the library (book {existing})"));
-                continue;
-            }
-            match add_formats(lib, existing, &missing) {
-                Ok(stored) => {
-                    report.formats_added_to.push(existing);
-                    report.files += stored.files;
-                    report.cloned += stored.cloned;
-                    report.copied += stored.copied;
-                    report.copied_bytes += stored.copied_bytes;
-                    report.formats.extend(missing.iter().map(|(f, _)| (existing, f.clone())));
-                }
-                Err(e) => report.failed.push(e.to_string()),
-            }
-            remove_temporary(&temporary);
-            continue;
-        }
-
-        let new = NewBook {
-            title_sort: Some(names::title_sort(&title)),
-            title: title.clone(),
-            authors,
-            series: meta.series.clone(),
-            series_end: meta.comic.as_ref().and_then(|c| c.issue_end),
-            publisher: meta.publisher.clone(),
-            published: meta.published,
-            description_html: meta.description.as_deref().map(html::sanitize).filter(|d| !d.trim().is_empty()),
-            tags: meta.tags.clone(),
-            languages: meta.languages.clone(),
-            identifiers: meta.identifiers.clone(),
-            // The file's own sort names ("Le Guin, Ursula K.") beat our guess.
-            author_sorts: meta
-                .authors
-                .iter()
-                .filter_map(|a| Some((a.name.trim().to_owned(), a.sort.as_deref()?.trim().to_owned())))
-                .filter(|(_, s)| !s.is_empty())
-                .collect(),
-            ..Default::default()
-        };
-
-        // A comic's own fields (issue, artists, …), made the first time one is added.
-        let custom = match meta.comic.as_deref() {
-            Some(comic) => match comic_custom(lib, comic, &mut comic_fields) {
-                Ok(values) => values,
-                Err(e) => {
-                    report.failed.push(format!("{}: {e}", path.display()));
-                    remove_temporary(&temporary);
-                    continue;
-                }
-            },
-            None => Vec::new(),
-        };
-        let cover = meta.cover.as_deref().map(Cover::Bytes);
-        match store_book(lib, &new, &files, cover, |tx, id| crate::custom::write_custom(tx, id, &custom)) {
-            Ok(stored) => {
-                report.added.push(stored.id);
-                report.files += stored.files;
-                report.covers += stored.covers;
-                report.cloned += stored.cloned;
-                report.copied += stored.copied;
-                report.copied_bytes += stored.copied_bytes;
-                report.warnings.extend(stored.warnings);
-                report.formats.extend(files.iter().map(|(f, _)| (stored.id, f.clone())));
-            }
-            Err(e) => report.failed.push(e.to_string()),
-        }
-        remove_temporary(&temporary);
+        add_group(lib, files, &mut ctx, None, true, &mut report, &mut |title| {
+            progress(AddProgress { done, total, title });
+        })?;
     }
     progress(AddProgress { done: total, total, title: "" });
     Ok(report)
+}
+
+/// What became of one book's files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookAdded {
+    /// A new book.
+    New(BookId),
+    /// A book already in the library (same title and first author) got the
+    /// formats it lacked.
+    Joined(BookId),
+    /// That book has every format given: nothing was stored.
+    AlreadyThere(BookId),
+}
+
+/// Add one book from `files`, its formats (one file per format), as adding
+/// files does: the hooks run, metadata is read from the best file, the cover
+/// is taken from it, the folder and file names are Magnitide's. What `given`
+/// sets is used over what the file says. With `join`, a book already in the
+/// library with the same title and first author gets the formats it lacks
+/// instead; without, it's a new book regardless.
+pub fn add_book_files(
+    lib: &mut Library,
+    files: &[PathBuf],
+    given: Option<&BookMetadata>,
+    join: bool,
+    hooks: &dyn ImportHooks,
+    plugins: &dyn MetadataPlugins,
+) -> Result<(BookAdded, AddReport)> {
+    let extra: Vec<String> = hooks.file_types().into_iter().map(|e| e.to_lowercase()).collect();
+    let mut group: Vec<(String, PathBuf)> = Vec::new();
+    for path in files {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let Some(format) = format_of_with(path, &extra) else {
+            return Err(Error::Import(format!("{name} isn't a book format Magnitide recognises")));
+        };
+        if group.iter().any(|(f, _)| *f == format) {
+            return Err(Error::Import(format!("{name} is a second {format} file for one book")));
+        }
+        group.push((format, path.clone()));
+    }
+    if group.is_empty() {
+        return Err(Error::Import("no files were given for the book".into()));
+    }
+    let mut report = AddReport::default();
+    let mut ctx =
+        AddContext { hooks, plugins, extra, convert_cbr: lib.convert_cbr_on_add()?, work: None, comic_fields: None };
+    match add_group(lib, group, &mut ctx, given, join, &mut report, &mut |_| {})? {
+        Some(added) => Ok((added, report)),
+        None => Err(Error::Import(report.failed.join("; "))),
+    }
+}
+
+/// The earliest book with this title (any case) and first author: the one
+/// adding files would join.
+pub fn find_book(lib: &Library, title: &str, author: Option<&str>) -> Result<Option<BookId>> {
+    Ok(existing_book(lib, title.trim(), author.map(str::trim).filter(|a| !a.is_empty()))?.map(|(id, _)| id))
+}
+
+/// What adding needs for every book of one add.
+struct AddContext<'a> {
+    hooks: &'a dyn ImportHooks,
+    plugins: &'a dyn MetadataPlugins,
+    /// Lower-case extensions the hooks handle.
+    extra: Vec<String>,
+    convert_cbr: bool,
+    work: Option<crate::convert::TempDir>,
+    comic_fields: Option<Vec<CustomField>>,
+}
+
+/// Add one book's files (format, path). A book that couldn't be added is in
+/// `report.failed`, and the answer is None.
+fn add_group(
+    lib: &mut Library,
+    files: Vec<(String, PathBuf)>,
+    ctx: &mut AddContext<'_>,
+    given: Option<&BookMetadata>,
+    join: bool,
+    report: &mut AddReport,
+    on_title: &mut dyn FnMut(&str),
+) -> Result<Option<BookAdded>> {
+    // Plugins first (calibre's on_import), on each file; a plugin may
+    // hand back a rewritten file, possibly with another extension.
+    let mut temporary = Vec::new();
+    let files: Vec<(String, PathBuf)> = files
+        .into_iter()
+        .map(|(format, path)| match ctx.hooks.on_import(&path, &format) {
+            ImportOutcome::Unchanged => (format, path),
+            ImportOutcome::Replaced { path: new, temporary: tmp } => {
+                if tmp {
+                    temporary.push(new.clone());
+                }
+                let format = format_of_with(&new, &ctx.extra).unwrap_or(format);
+                (format, new)
+            }
+            ImportOutcome::Failed(why) => {
+                report.warnings.push(format!("{}: {why}; added as it is", path.display()));
+                (format, path)
+            }
+        })
+        .collect();
+    // CBR comics repacked as CBZ on the way in, when the library asks for that.
+    let files =
+        if ctx.convert_cbr { cbr_as_cbz(files, &mut ctx.work, &mut temporary, &mut report.warnings) } else { files };
+    let added = store_group(lib, &files, ctx, given, join, report, on_title);
+    remove_temporary(&temporary);
+    added
+}
+
+/// [`add_group`], once the hooks have run.
+fn store_group(
+    lib: &mut Library,
+    files: &[(String, PathBuf)],
+    ctx: &mut AddContext<'_>,
+    given: Option<&BookMetadata>,
+    join: bool,
+    report: &mut AddReport,
+    on_title: &mut dyn FnMut(&str),
+) -> Result<Option<BookAdded>> {
+    let (format, path) = metadata_source(files);
+    let mut meta = metadata::read_with(path, format, ctx.plugins);
+    if let Some(given) = given {
+        lay_over(&mut meta, given);
+    }
+    let title = meta.title.clone().unwrap_or_else(|| book_stem(path));
+    on_title(&title);
+
+    // A comic's authors are its writers (ComicInfo's Writer); its artists keep their own field.
+    let authors: Vec<String> =
+        meta.authors.iter().map(|a| a.name.trim().to_owned()).filter(|a| !a.is_empty()).collect();
+    // The same book (title and first author) already here: add only the
+    // formats it doesn't have yet.
+    if join && let Some((existing, have)) = existing_book(lib, &title, authors.first().map(String::as_str))? {
+        let missing: Vec<(String, PathBuf)> = files.iter().filter(|(f, _)| !have.contains(f)).cloned().collect();
+        if missing.is_empty() {
+            report.duplicates.push(format!("“{title}” is already in the library (book {existing})"));
+            return Ok(Some(BookAdded::AlreadyThere(existing)));
+        }
+        return Ok(match add_formats(lib, existing, &missing) {
+            Ok(stored) => {
+                report.formats_added_to.push(existing);
+                report.files += stored.files;
+                report.cloned += stored.cloned;
+                report.copied += stored.copied;
+                report.copied_bytes += stored.copied_bytes;
+                report.formats.extend(missing.iter().map(|(f, _)| (existing, f.clone())));
+                Some(BookAdded::Joined(existing))
+            }
+            Err(e) => {
+                report.failed.push(e.to_string());
+                None
+            }
+        });
+    }
+
+    let new = NewBook {
+        title_sort: Some(names::title_sort(&title)),
+        title: title.clone(),
+        authors,
+        series: meta.series.clone(),
+        series_end: meta.comic.as_ref().and_then(|c| c.issue_end),
+        publisher: meta.publisher.clone(),
+        published: meta.published,
+        description_html: meta.description.as_deref().map(html::sanitize).filter(|d| !d.trim().is_empty()),
+        tags: meta.tags.clone(),
+        languages: meta.languages.clone(),
+        identifiers: meta.identifiers.clone(),
+        // The file's own sort names ("Le Guin, Ursula K.") beat our guess.
+        author_sorts: meta
+            .authors
+            .iter()
+            .filter_map(|a| Some((a.name.trim().to_owned(), a.sort.as_deref()?.trim().to_owned())))
+            .filter(|(_, s)| !s.is_empty())
+            .collect(),
+        ..Default::default()
+    };
+
+    // A comic's own fields (issue, artists, …), made the first time one is added.
+    let custom = match meta.comic.as_deref() {
+        Some(comic) => match comic_custom(lib, comic, &mut ctx.comic_fields) {
+            Ok(values) => values,
+            Err(e) => {
+                report.failed.push(format!("{}: {e}", path.display()));
+                return Ok(None);
+            }
+        },
+        None => Vec::new(),
+    };
+    let cover = meta.cover.as_deref().map(Cover::Bytes);
+    Ok(match store_book(lib, &new, files, cover, |tx, id| crate::custom::write_custom(tx, id, &custom)) {
+        Ok(stored) => {
+            report.added.push(stored.id);
+            report.files += stored.files;
+            report.covers += stored.covers;
+            report.cloned += stored.cloned;
+            report.copied += stored.copied;
+            report.copied_bytes += stored.copied_bytes;
+            report.warnings.extend(stored.warnings);
+            report.formats.extend(files.iter().map(|(f, _)| (stored.id, f.clone())));
+            Some(BookAdded::New(stored.id))
+        }
+        Err(e) => {
+            report.failed.push(e.to_string());
+            None
+        }
+    })
+}
+
+/// What `given` sets, over what the file said.
+fn lay_over(meta: &mut BookMetadata, given: &BookMetadata) {
+    let text = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    if let Some(title) = text(&given.title) {
+        meta.title = Some(title);
+    }
+    if given.authors.iter().any(|a| !a.name.trim().is_empty()) {
+        meta.authors = given.authors.clone();
+    }
+    if given.series.is_some() {
+        meta.series = given.series.clone();
+    }
+    if let Some(publisher) = text(&given.publisher) {
+        meta.publisher = Some(publisher);
+    }
+    if given.published.is_some() {
+        meta.published = given.published;
+    }
+    if !given.languages.is_empty() {
+        meta.languages = given.languages.clone();
+    }
+    meta.identifiers.extend(given.identifiers.clone());
+    if let Some(description) = text(&given.description) {
+        meta.description = Some(description);
+    }
+    if !given.tags.is_empty() {
+        meta.tags = given.tags.clone();
+    }
+    if given.cover.as_ref().is_some_and(|c| !c.is_empty()) {
+        meta.cover = given.cover.clone();
+    }
 }
 
 /// Files under `path`; folders are searched recursively (hidden entries and
@@ -705,6 +842,58 @@ mod tests {
         // Every format already there: a duplicate, nothing added.
         let again = add_files(&mut lib, &[later], |_| {}).unwrap();
         assert_eq!((again.formats_added_to.len(), again.duplicates.len(), again.files), (0, 1, 0));
+    }
+
+    #[test]
+    fn one_book_is_added_from_its_files_with_what_is_given() {
+        let (_tmp, mut lib, drop) = setup();
+        make_epub(&drop.join("a.epub"), EPUB2_OPF, None);
+        fs::write(drop.join("b.pdf"), "pdf bytes").unwrap();
+        let add = |lib: &mut Library, files: &[&str], given: Option<&BookMetadata>, join: bool| {
+            let files: Vec<PathBuf> = files.iter().map(|f| drop.join(f)).collect();
+            add_book_files(lib, &files, given, join, &NoHooks, &NoHooks).map(|(added, _)| added)
+        };
+
+        // Differently named files are one book, with the file's metadata.
+        let BookAdded::New(id) = add(&mut lib, &["a.epub", "b.pdf"], None, true).unwrap() else { panic!("a new book") };
+        let cat = lib.load_catalog().unwrap();
+        let b = cat.get(id).unwrap();
+        assert_eq!(
+            (b.title.as_str(), b.authors.as_slice()),
+            ("The Dispossessed", &["Ursula K. Le Guin".to_owned()][..])
+        );
+        assert_eq!(b.formats.len(), 2);
+        assert_eq!(find_book(&lib, " the dispossessed ", Some("Ursula K. Le Guin")).unwrap(), Some(id));
+        assert_eq!(find_book(&lib, "The Dispossessed", Some("Someone Else")).unwrap(), None);
+
+        // Again: the book is there in both formats. A format it lacks joins it.
+        assert_eq!(add(&mut lib, &["a.epub"], None, true).unwrap(), BookAdded::AlreadyThere(id));
+        fs::write(drop.join("c.txt"), "text").unwrap();
+        let named = BookMetadata {
+            title: Some("The Dispossessed".into()),
+            authors: vec![metadata::Author { name: "Ursula K. Le Guin".into(), sort: None }],
+            ..Default::default()
+        };
+        assert_eq!(add(&mut lib, &["c.txt"], Some(&named), true).unwrap(), BookAdded::Joined(id));
+        assert_eq!(lib.load_catalog().unwrap().get(id).unwrap().formats.len(), 3);
+
+        // Without joining it's a new book; what's given beats what the file says.
+        let given = BookMetadata { title: Some("Anarres".into()), tags: vec!["Utopia".into()], ..Default::default() };
+        let BookAdded::New(other) = add(&mut lib, &["a.epub"], Some(&given), false).unwrap() else {
+            panic!("a new book")
+        };
+        let cat = lib.load_catalog().unwrap();
+        let b = cat.get(other).unwrap();
+        assert_eq!((b.title.as_str(), b.tags.as_slice()), ("Anarres", &["Utopia".to_owned()][..]));
+        assert_eq!(b.authors, ["Ursula K. Le Guin"], "what isn't given stays the file's");
+
+        // Not books, two files of one format, or nothing: refused, nothing stored.
+        fs::write(drop.join("photo.jpg"), "jpg").unwrap();
+        fs::write(drop.join("d.pdf"), "pdf").unwrap();
+        assert!(add(&mut lib, &["photo.jpg"], None, true).unwrap_err().to_string().contains("isn't a book format"));
+        assert!(add(&mut lib, &["b.pdf", "d.pdf"], None, true).unwrap_err().to_string().contains("second PDF"));
+        assert!(add(&mut lib, &[], None, true).is_err());
+        assert_eq!(lib.load_catalog().unwrap().books.len(), 2);
     }
 
     #[test]

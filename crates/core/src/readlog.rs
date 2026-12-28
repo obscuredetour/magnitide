@@ -18,7 +18,7 @@
 //! overlap the ones it brings (a sitting that went on after the last import
 //! is the same sitting, longer).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use magnitide_catalog::matching::{author_similarity, normalize_title};
@@ -31,6 +31,7 @@ use crate::error::Result;
 pub mod kobalt;
 pub mod kobo;
 pub mod koreader;
+mod position;
 
 /// The store's schema version (`PRAGMA user_version`).
 const SCHEMA: i64 = 4;
@@ -109,6 +110,19 @@ pub struct NewSession {
     /// 0–1 through the book, where the reader knew its length.
     pub start_progress: Option<f64>,
     pub end_progress: Option<f64>,
+}
+
+/// Where a book was when it was closed, noted apart from the sittings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mark {
+    /// The book's title, as the reader has it.
+    pub title: String,
+    /// Seconds since the epoch (UTC).
+    pub at: i64,
+    /// 0–1 through the book.
+    pub progress: f64,
+    /// Pages turned since it was opened.
+    pub pages: u32,
 }
 
 /// A stored book.
@@ -265,8 +279,25 @@ impl ReadingLog {
                 // Kobalt reads inside Kobo's software, which records a
                 // sitting of its own for the same reading: Kobalt's, which
                 // leaves out its menus and sleep, is the one kept.
+                let (mut start_progress, mut end_progress, mut pages) = (s.start_progress, s.end_progress, s.pages);
                 match source {
                     Source::Kobalt => {
+                        // What Kobo's sittings knew of how far the book was
+                        // (see `mark`) goes to Kobalt's, which doesn't say.
+                        let mut theirs = tx.prepare_cached(
+                            "SELECT start_progress, end_progress, pages FROM sessions
+                             WHERE source = 'kobo' AND started <= ?2 AND ended >= ?1 ORDER BY started",
+                        )?;
+                        let theirs = theirs
+                            .query_map(params![s.started, s.ended], |r| {
+                                Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, u32>(2)?))
+                            })?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        start_progress = start_progress.or_else(|| theirs.iter().find_map(|t| t.0));
+                        end_progress = end_progress.or_else(|| theirs.iter().rev().find_map(|t| t.1));
+                        if pages == 0 {
+                            pages = theirs.iter().map(|t| t.2).sum();
+                        }
                         tx.execute(
                             "DELETE FROM sessions WHERE source = 'kobo' AND started <= ?2 AND ended >= ?1",
                             params![s.started, s.ended],
@@ -289,9 +320,13 @@ impl ReadingLog {
                     // It stays with the book it was first filed under: the
                     // reader may name that book less well next time (its file
                     // gone from the device, say).
+                    // A reader that says less this time (Kobo forgets where
+                    // a sitting ended once it has reported it) leaves what
+                    // was known.
                     let updated = tx.execute(
-                        "UPDATE sessions SET device = ?3, started = ?4, ended = ?5, active_secs = ?6, pages = ?7,
-                           start_progress = ?8, end_progress = ?9
+                        "UPDATE sessions SET device = ?3, started = ?4, ended = ?5, active_secs = ?6,
+                           pages = CASE WHEN ?7 > 0 THEN ?7 ELSE pages END,
+                           start_progress = coalesce(?8, start_progress), end_progress = coalesce(?9, end_progress)
                          WHERE source = ?1 AND external_id = ?2",
                         params![
                             source.as_str(),
@@ -300,9 +335,9 @@ impl ReadingLog {
                             s.started,
                             s.ended,
                             s.active_secs,
-                            s.pages,
-                            s.start_progress,
-                            s.end_progress
+                            pages,
+                            start_progress,
+                            end_progress
                         ],
                     )?;
                     if updated > 0 {
@@ -330,15 +365,71 @@ impl ReadingLog {
                         s.started,
                         s.ended,
                         s.active_secs,
-                        s.pages,
-                        s.start_progress,
-                        s.end_progress
+                        pages,
+                        start_progress,
+                        end_progress
                     ],
                 )?;
             }
         }
         tx.commit()?;
         Ok(report)
+    }
+
+    /// Note where books were when they were closed, on the sittings those
+    /// moments belong to: for readers whose sessions don't say (Kobo's
+    /// software and Kobalt inside it, see [`kobo::marks`]). A sitting ends
+    /// where its last mark was and starts where the book's mark before it
+    /// was. Returns how many sittings were told something.
+    pub fn mark(&mut self, marks: &[Mark]) -> Result<usize> {
+        /// A mark is its sitting's when it's this close to it (seconds):
+        /// the two are written a moment apart.
+        const NEAR: i64 = 120;
+        #[derive(Default)]
+        struct Told {
+            start: Option<f64>,
+            end: f64,
+            pages: u32,
+        }
+        let mut sorted: Vec<&Mark> = marks.iter().filter(|m| (0.0..=1.0).contains(&m.progress)).collect();
+        sorted.sort_by_key(|m| m.at);
+        let tx = self.conn.transaction()?;
+        let mut told: BTreeMap<i64, Told> = BTreeMap::new();
+        let mut before: HashMap<String, f64> = HashMap::new();
+        for m in sorted {
+            let title = m.title.trim().to_lowercase();
+            let sitting: Option<i64> = tx
+                .query_row(
+                    "SELECT s.id FROM sessions s JOIN documents d ON d.id = s.document_id
+                     WHERE lower(trim(d.title)) = ?1 AND s.source IN ('kobo', 'kobalt')
+                       AND s.started - ?3 <= ?2 AND s.ended + ?3 >= ?2
+                     ORDER BY abs(s.ended - ?2) LIMIT 1",
+                    params![title, m.at, NEAR],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = sitting {
+                let t = told.entry(id).or_default();
+                t.start = t.start.or(before.get(&title).copied());
+                t.end = m.progress;
+                t.pages += m.pages;
+            }
+            before.insert(title, m.progress);
+        }
+        for (id, t) in &told {
+            // The marks may be only the later part of what was there at an
+            // earlier import: an earlier start and more pages stand.
+            tx.execute(
+                "UPDATE sessions SET end_progress = ?3, pages = max(pages, ?4),
+                   start_progress = CASE WHEN ?2 IS NULL THEN start_progress
+                                         WHEN start_progress IS NULL OR start_progress > ?2 THEN ?2
+                                         ELSE start_progress END
+                 WHERE id = ?1",
+                params![id, t.start, t.end, t.pages],
+            )?;
+        }
+        tx.commit()?;
+        Ok(told.len())
     }
 
     /// Every book the log has reading for.

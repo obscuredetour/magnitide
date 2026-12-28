@@ -32,7 +32,9 @@ use magnitide_core::hooks::{ImportHooks, ImportOutcome, MetadataPlugins, Precede
 use magnitide_core::metadata::BookMetadata;
 use magnitide_plugins::shadow::{Shadow, baseline};
 use magnitide_plugins::{Configured, Hook, HostChoice, Installed, PluginHostStatus, PluginMenus, Plugins, Progress};
-use magnitide_plugins_wasm::{ActionReport, Installed as NativePlugin, LibraryAccess, WasmPlugins};
+use magnitide_plugins_wasm::{
+    ActionReport, BookAdded, Installed as NativePlugin, LibraryAccess, SelectItem as NativeSelectItem, WasmPlugins,
+};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -60,8 +62,9 @@ pub const PLUGIN_JOB_EVENT: &str = "plugin-job";
 /// `answer_native_question`. Matches `onPluginQuestion`.
 pub const PLUGIN_QUESTION_EVENT: &str = "plugin-question";
 
-/// A question from a running library action: choices to pick from, or a
-/// line of text to type (`placeholder` set).
+/// A question from a running library action: choices to pick from, a
+/// line of text to type (`placeholder` set), or a list to pick rows from
+/// (`items` set).
 #[derive(Clone, Serialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +74,11 @@ pub struct NativeQuestion {
     question: String,
     choices: Vec<String>,
     placeholder: Option<String>,
+    /// The text is a secret: typed into a masked field.
+    secret: bool,
+    items: Option<Vec<NativeSelectItem>>,
+    /// Whether several rows of `items` may be picked.
+    multiple: bool,
 }
 
 /// Questions waiting for their answer, by token.
@@ -81,6 +89,15 @@ pub struct NativeQuestions(Mutex<HashMap<u64, std::sync::mpsc::Sender<Option<Ans
 enum Answer {
     Choice(u32),
     Text(String),
+    Picked(Vec<u32>),
+}
+
+/// What to ask besides the question itself.
+enum Asking<'a> {
+    Choices(&'a [String]),
+    Text(&'a str),
+    Secret(&'a str),
+    List(&'a [NativeSelectItem], bool),
 }
 
 /// How long an action waits for an answer before going on without one.
@@ -391,12 +408,33 @@ pub fn create(app: &AppHandle) -> Plugins {
 /// problem as the error of the folder itself.
 pub fn create_native(app: &AppHandle) -> WasmPlugins {
     let dir = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from(".")).join("plugins");
-    match WasmPlugins::new(dir.clone()) {
+    let mut plugins = match WasmPlugins::new(dir.clone()) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("plugins: {e}");
             WasmPlugins::new(std::env::temp_dir().join("magnitide-plugins")).unwrap_or_else(|e| panic!("{e}"))
         }
+    };
+    plugins.set_secrets(Arc::new(PluginSecrets(app.clone())));
+    plugins
+}
+
+/// Plugins' secrets: in the system keychain with the app's own, each under
+/// an account name of the plugin's (`plugin/<slug>/<key>`). Reached only
+/// when a plugin asks, which is off the main thread.
+struct PluginSecrets(AppHandle);
+
+impl magnitide_plugins_wasm::SecretStore for PluginSecrets {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        self.0.state::<crate::keys::Secrets>().keychain()?.get(account)
+    }
+
+    fn set(&self, account: &str, secret: &str) -> Result<(), String> {
+        self.0.state::<crate::keys::Secrets>().keychain()?.set(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> Result<(), String> {
+        self.0.state::<crate::keys::Secrets>().keychain()?.delete(account)
     }
 }
 
@@ -786,9 +824,14 @@ pub async fn install_native_plugin(app: AppHandle, path: String) -> CmdResult<Na
 
 #[tauri::command]
 pub async fn remove_native_plugin(app: AppHandle, name: String) -> CmdResult<Vec<NativePlugin>> {
-    let plugins = app.state::<WasmPlugins>();
-    plugins.remove(&name)?;
-    Ok(plugins.list())
+    // Off the main thread: its secrets are deleted from the keychain.
+    tauri::async_runtime::spawn_blocking(move || {
+        let plugins = app.state::<WasmPlugins>();
+        plugins.remove(&name)?;
+        Ok(plugins.list())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -812,6 +855,7 @@ pub async fn answer_native_question(
     token: u64,
     choice: Option<u32>,
     text: Option<String>,
+    picked: Option<Vec<u32>>,
 ) -> CmdResult<()> {
     let sender = state
         .0
@@ -819,13 +863,46 @@ pub async fn answer_native_question(
         .unwrap_or_else(|e| e.into_inner())
         .remove(&token)
         .ok_or("That question was answered already.")?;
-    let answer = match (choice, text) {
-        (Some(c), _) => Some(Answer::Choice(c)),
-        (None, Some(t)) => Some(Answer::Text(t)),
-        (None, None) => None,
+    let answer = match (choice, text, picked) {
+        (Some(c), ..) => Some(Answer::Choice(c)),
+        (None, Some(t), _) => Some(Answer::Text(t)),
+        (None, None, Some(p)) => Some(Answer::Picked(p)),
+        (None, None, None) => None,
     };
     let _ = sender.send(answer);
     Ok(())
+}
+
+/// Take back a folder the user gave a Magnitide plugin to read.
+#[tauri::command]
+pub async fn revoke_native_plugin_folder(app: AppHandle, name: String, folder: String) -> CmdResult<Vec<NativePlugin>> {
+    let plugins = app.state::<WasmPlugins>();
+    plugins.revoke_folder(&name, &folder)?;
+    Ok(plugins.list())
+}
+
+/// The names a Magnitide plugin has kept settings under.
+#[tauri::command]
+pub async fn native_plugin_settings(app: AppHandle, name: String) -> CmdResult<Vec<String>> {
+    app.state::<WasmPlugins>().settings_keys(&name)
+}
+
+/// Delete the secrets a Magnitide plugin keeps in the keychain.
+#[tauri::command]
+pub async fn clear_native_plugin_secrets(app: AppHandle, name: String) -> CmdResult<Vec<NativePlugin>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let plugins = app.state::<WasmPlugins>();
+        plugins.clear_secrets(&name)?;
+        Ok(plugins.list())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Forget everything a Magnitide plugin kept in its settings.
+#[tauri::command]
+pub async fn clear_native_plugin_settings(app: AppHandle, name: String) -> CmdResult<()> {
+    app.state::<WasmPlugins>().clear_settings(&name)
 }
 
 /// The library actions that are on, with their menus (nothing runs for this).
@@ -859,7 +936,7 @@ pub async fn run_native_action(
     let loaded = state.current().ok_or("No library is open")?;
     let native = loaded.native.clone().ok_or_else(|| crate::commands::READ_ONLY.to_owned())?;
     let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let ran = tauri::async_runtime::spawn_blocking(move || {
         let lib = Arc::new(AppLibrary {
             app: app2.clone(),
             plugin: plugin.clone(),
@@ -868,6 +945,7 @@ pub async fn run_native_action(
             catalog: Mutex::new(Arc::new(loaded.catalog.clone())),
             dirty: AtomicBool::new(false),
             status: Mutex::new(String::new()),
+            added: Mutex::new(Vec::new()),
         });
         let result = app2.state::<WasmPlugins>().run_action(&plugin, &item, &selection, lib.clone());
         // Whatever it did is in the library: show it.
@@ -879,10 +957,18 @@ pub async fn run_native_action(
                 state.replace(current.with_catalog(catalog));
             }
         }
-        result.map(|ActionReport { summary, updated }| NativeActionDone { summary, updated })
+        let added = std::mem::take(&mut *lib.added.lock().unwrap_or_else(|e| e.into_inner()));
+        result.map(|ActionReport { summary, updated }| (NativeActionDone { summary, updated }, added))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    let (done, added) = ran?;
+    // Books it added are adds like any other: the file-type plugins that run after one.
+    if !added.is_empty() {
+        post_hooks(&app, Hook::Postimport, added.clone()).await;
+        post_hooks(&app, Hook::Postadd, added).await;
+    }
+    Ok(done)
 }
 
 /// The open library as a Magnitide library action sees it: reads from the
@@ -898,6 +984,8 @@ struct AppLibrary {
     dirty: AtomicBool,
     /// The last status line, repeated with the progress.
     status: Mutex<String>,
+    /// Files it stored by adding books: the book and its formats.
+    added: Mutex<Vec<(BookId, Vec<String>)>>,
 }
 
 impl AppLibrary {
@@ -925,7 +1013,7 @@ impl AppLibrary {
 
 impl AppLibrary {
     /// Put a question to the user and wait for the answer (an hour at most).
-    fn question(&self, question: &str, choices: &[String], placeholder: Option<&str>) -> Option<Answer> {
+    fn question(&self, question: &str, asking: Asking) -> Option<Answer> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static TOKEN: AtomicU64 = AtomicU64::new(1);
         let token = TOKEN.fetch_add(1, Ordering::SeqCst);
@@ -938,8 +1026,20 @@ impl AppLibrary {
                 plugin: self.plugin.clone(),
                 token,
                 question: question.to_owned(),
-                choices: choices.to_vec(),
-                placeholder: placeholder.map(str::to_owned),
+                choices: match asking {
+                    Asking::Choices(choices) => choices.to_vec(),
+                    _ => Vec::new(),
+                },
+                placeholder: match asking {
+                    Asking::Text(placeholder) | Asking::Secret(placeholder) => Some(placeholder.to_owned()),
+                    _ => None,
+                },
+                secret: matches!(asking, Asking::Secret(_)),
+                items: match asking {
+                    Asking::List(items, _) => Some(items.to_vec()),
+                    _ => None,
+                },
+                multiple: matches!(asking, Asking::List(_, true)),
             },
         );
         if sent.is_err() {
@@ -1012,17 +1112,88 @@ impl LibraryAccess for AppLibrary {
     }
 
     fn ask(&self, question: &str, choices: &[String]) -> Option<u32> {
-        match self.question(question, choices, None)? {
+        match self.question(question, Asking::Choices(choices))? {
             Answer::Choice(c) => Some(c),
-            Answer::Text(_) => None,
+            _ => None,
         }
     }
 
     fn ask_text(&self, question: &str, placeholder: &str) -> Option<String> {
-        match self.question(question, &[], Some(placeholder))? {
+        match self.question(question, Asking::Text(placeholder))? {
             Answer::Text(t) => Some(t),
-            Answer::Choice(_) => None,
+            _ => None,
         }
+    }
+
+    fn ask_secret(&self, question: &str, placeholder: &str) -> Option<String> {
+        match self.question(question, Asking::Secret(placeholder))? {
+            Answer::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    fn reading_books(&self) -> Result<Vec<magnitide_plugins_wasm::LoggedBook>, String> {
+        let lib = self.app.state::<AppState>().current().filter(|c| c.root == self.root);
+        Ok(crate::reading_log::load(&self.app, lib.as_deref())?.0)
+    }
+
+    fn reading_sessions(&self) -> Result<Vec<magnitide_core::readlog::Session>, String> {
+        Ok(crate::reading_log::load(&self.app, None)?.1)
+    }
+
+    fn select(&self, question: &str, items: &[NativeSelectItem], multiple: bool) -> Option<Vec<u32>> {
+        match self.question(question, Asking::List(items, multiple))? {
+            Answer::Picked(picked) => Some(picked),
+            _ => None,
+        }
+    }
+
+    /// Magnitide's own dialog first, naming the plugin and what it wants
+    /// the folder for (the system's folder panel can't say either), then
+    /// the panel.
+    fn pick_folder(&self, reason: &str) -> Option<PathBuf> {
+        use tauri_plugin_dialog::DialogExt;
+
+        let question = if reason.is_empty() {
+            format!("{} wants to read a folder on this computer.", self.plugin)
+        } else {
+            format!("{} wants to read a folder on this computer: {reason}", self.plugin)
+        };
+        let question = format!(
+            "{question}\n\nIt will be able to read everything in the folder you choose, now and when it next runs, \
+             until you remove the folder in Settings › Plugins. It can't change anything there."
+        );
+        // The dialog has its own Cancel.
+        let choices = ["Choose Folder…".to_owned()];
+        match self.question(&question, Asking::Choices(&choices))? {
+            Answer::Choice(0) => {}
+            _ => return None,
+        }
+        self.app
+            .dialog()
+            .file()
+            .set_title(format!("A folder for {} to read", self.plugin))
+            .blocking_pick_folder()
+            .and_then(|f| f.into_path().ok())
+    }
+
+    fn find_book(&self, title: &str, author: Option<&str>) -> Option<BookId> {
+        let lib = self.native.lock().unwrap_or_else(|e| e.into_inner());
+        magnitide_core::import::find_book(&lib, title, author).ok().flatten()
+    }
+
+    fn add_book(&self, files: &[PathBuf], meta: Option<&BookMetadata>, join: bool) -> Result<BookAdded, String> {
+        let hooks = AppHooks(self.app.clone());
+        let (added, report) =
+            self.write(|lib| magnitide_core::import::add_book_files(lib, files, meta, join, &hooks, &hooks))?;
+        let id = match added {
+            BookAdded::New(id) | BookAdded::Joined(id) | BookAdded::AlreadyThere(id) => id,
+        };
+        let formats: Vec<String> = report.formats.into_iter().filter(|(b, _)| *b == id).map(|(_, f)| f).collect();
+        if !formats.is_empty() {
+            self.added.lock().unwrap_or_else(|e| e.into_inner()).push((id, formats));
+        }
+        Ok(added)
     }
 }
 
