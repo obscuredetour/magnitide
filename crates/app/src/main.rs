@@ -271,6 +271,7 @@ fn main() {
             plugins::revoke_native_plugin_folder,
             plugins::native_plugin_settings,
             plugins::clear_native_plugin_settings,
+            plugins::clear_native_plugin_secrets,
             plugins::install_plugin,
             plugins::remove_plugin,
             plugins::set_plugin_enabled,

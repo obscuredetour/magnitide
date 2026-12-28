@@ -6,7 +6,11 @@ import type { NativeSelectItem } from "./NativeSelectItem";
  * line of text to type (`placeholder` set), or a list to pick rows from
  * (`items` set).
  */
-export type NativeQuestion = { plugin: string, token: number, question: string, choices: Array<string>, placeholder: string | null, items: Array<NativeSelectItem> | null, 
+export type NativeQuestion = { plugin: string, token: number, question: string, choices: Array<string>, placeholder: string | null, 
+/**
+ * The text is a secret: typed into a masked field.
+ */
+secret: boolean, items: Array<NativeSelectItem> | null, 
 /**
  * Whether several rows of `items` may be picked.
  */

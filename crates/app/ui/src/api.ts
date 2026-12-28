@@ -44,6 +44,7 @@ import type { SendReport } from './bindings/SendReport';
 import type { Installed as InstalledPlugin } from './bindings/Installed';
 import type { NativePlugin } from './bindings/NativePlugin';
 import type { NativeCapability } from './bindings/NativeCapability';
+import type { NativeTrigger } from './bindings/NativeTrigger';
 import type { NativeKind } from './bindings/NativeKind';
 import type { NativeMenuItem } from './bindings/NativeMenuItem';
 import type { NativeActionDone } from './bindings/NativeActionDone';
@@ -138,6 +139,7 @@ export type {
   InstalledPlugin,
   NativePlugin,
   NativeCapability,
+  NativeTrigger,
   NativeKind,
   NativeMenuItem,
   NativeActionDone,
@@ -577,6 +579,9 @@ export const api = {
   nativePluginSettings: (name: string) => invoke<string[]>('native_plugin_settings', { name }),
 
   clearNativePluginSettings: (name: string) => invoke<void>('clear_native_plugin_settings', { name }),
+
+  /** Delete the secrets a Magnitide plugin keeps in the keychain. */
+  clearNativePluginSecrets: (name: string) => invoke<NativePlugin[]>('clear_native_plugin_secrets', { name }),
 
   async chooseNativePlugin(): Promise<string | null> {
     const picked = await open({

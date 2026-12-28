@@ -3,4 +3,4 @@
 /**
  * What a plugin may do, declared in its manifest and granted at install.
  */
-export type NativeCapability = "network" | "write-library" | "read-files" | "user-files";
+export type NativeCapability = "network" | "write-library" | "read-files" | "user-files" | "reading-log";

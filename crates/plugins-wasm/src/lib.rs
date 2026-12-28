@@ -48,6 +48,7 @@ mod import_hook_bindings {
             "magnitide:plugin/log": crate::bindings::magnitide::plugin::log,
             "magnitide:plugin/http": crate::bindings::magnitide::plugin::http,
             "magnitide:plugin/settings": crate::bindings::magnitide::plugin::settings,
+            "magnitide:plugin/secrets": crate::bindings::magnitide::plugin::secrets,
         },
     });
 }
@@ -61,6 +62,7 @@ mod file_metadata_bindings {
             "magnitide:plugin/log": crate::bindings::magnitide::plugin::log,
             "magnitide:plugin/http": crate::bindings::magnitide::plugin::http,
             "magnitide:plugin/settings": crate::bindings::magnitide::plugin::settings,
+            "magnitide:plugin/secrets": crate::bindings::magnitide::plugin::secrets,
         },
     });
 }
@@ -74,18 +76,19 @@ mod library_action_bindings {
             "magnitide:plugin/log": crate::bindings::magnitide::plugin::log,
             "magnitide:plugin/http": crate::bindings::magnitide::plugin::http,
             "magnitide:plugin/settings": crate::bindings::magnitide::plugin::settings,
+            "magnitide:plugin/secrets": crate::bindings::magnitide::plugin::secrets,
         },
     });
 }
 
 use bindings::MetadataSourcePlugin;
-use bindings::magnitide::plugin::{http, log, settings, types};
+use bindings::magnitide::plugin::{http, log, secrets, settings, types};
 use file_metadata_bindings::FileMetadataPlugin;
 use file_metadata_bindings::exports::magnitide::plugin::file_metadata as wit_file_metadata;
 use import_hook_bindings::ImportHookPlugin;
 use import_hook_bindings::exports::magnitide::plugin::import_hook as wit_import_hook;
 use library_action_bindings::LibraryActionPlugin;
-use library_action_bindings::magnitide::plugin::{files, library, ui};
+use library_action_bindings::magnitide::plugin::{files, library, reading, ui};
 
 /// The API version this host provides; a plugin's manifest names the one it targets.
 pub const API_VERSION: &str = "0.2";
@@ -108,6 +111,10 @@ const LOG_LINES: usize = 400;
 const SETTINGS_KEY_LIMIT: usize = 128;
 const SETTINGS_VALUE_LIMIT: usize = 64 * 1024;
 const SETTINGS_LIMIT: usize = 1024 * 1024;
+/// What a plugin may keep in the keychain: a value's size (Windows
+/// Credential Manager takes about this much), and how many.
+const SECRET_VALUE_LIMIT: usize = 1024;
+const SECRETS_LIMIT: usize = 32;
 /// The most `files.read` gives in one call.
 const READ_LIMIT: u64 = 16 * 1024 * 1024;
 /// The most rows `ui.select` shows.
@@ -126,6 +133,8 @@ pub enum Capability {
     ReadFiles,
     /// Reading folders on the computer that the user chooses (library actions).
     UserFiles,
+    /// Reading the reading log (library actions).
+    ReadingLog,
 }
 
 impl Capability {
@@ -136,8 +145,47 @@ impl Capability {
             Capability::WriteLibrary => "write-library",
             Capability::ReadFiles => "read-files",
             Capability::UserFiles => "user-files",
+            Capability::ReadingLog => "reading-log",
         }
     }
+}
+
+/// Something that happens in Magnitide, which a library action can ask to
+/// be run on (the manifest's `[triggers]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, rename = "NativeTrigger"))]
+#[serde(rename_all = "kebab-case")]
+pub enum Trigger {
+    /// The reading log gained reading (an e-reader was plugged in, or sent
+    /// its statistics over Wi-Fi).
+    ReadingLogChanged,
+}
+
+/// A place that keeps secrets by account name: the system keychain, in the
+/// app. Plugins' secrets are filed under `plugin/<slug>/<key>`.
+pub trait SecretStore: Send + Sync {
+    /// The secret, or None when there isn't one.
+    fn get(&self, account: &str) -> Result<Option<String>, String>;
+    fn set(&self, account: &str, secret: &str) -> Result<(), String>;
+    /// Nothing to delete is fine.
+    fn delete(&self, account: &str) -> Result<(), String>;
+}
+
+fn secret_account(slug: &str, key: &str) -> String {
+    format!("plugin/{slug}/{key}")
+}
+
+/// A book with reading in the log, as a library action sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoggedBook {
+    /// Names it in a session's `document`.
+    pub document: i64,
+    /// The open library's book, when it's one of them.
+    pub book: Option<BookId>,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub percent: Option<u8>,
+    pub left_secs: Option<u32>,
 }
 
 /// What kind of plugin, by the world it implements.
@@ -174,6 +222,10 @@ pub struct Manifest {
     /// The component file inside the zip ("plugin.wasm").
     #[serde(default = "default_component")]
     pub component: String,
+    /// Menu items (by id) a library action wants run by itself, by what
+    /// sets them off.
+    #[serde(default)]
+    pub triggers: BTreeMap<Trigger, String>,
 }
 
 fn default_component() -> String {
@@ -195,6 +247,9 @@ pub struct Installed {
     /// Folders on the computer the user gave it to read (`files.pick-folder`).
     #[serde(default)]
     pub folders: Vec<String>,
+    /// The names of the secrets it keeps in the keychain (not the secrets).
+    #[serde(default)]
+    pub secrets: Vec<String>,
 }
 
 /// A row of a list a library action asks the user to pick from.
@@ -272,6 +327,8 @@ pub struct WasmPlugins {
     errors: Mutex<BTreeMap<String, String>>,
     ticking: Arc<AtomicBool>,
     call_timeout: Duration,
+    /// Where plugins' secrets are kept; None where there's nowhere.
+    secrets: Option<Arc<dyn SecretStore>>,
 }
 
 impl Drop for WasmPlugins {
@@ -376,6 +433,7 @@ struct State {
     capabilities: Vec<Capability>,
     /// None while the plugin is being installed: nothing is kept then.
     home: Option<Home>,
+    secrets: Option<Arc<dyn SecretStore>>,
     /// The folders the user gave it, as they resolve.
     folders: Vec<PathBuf>,
     /// Files put in the sandbox by `files.open`, for their folders' names.
@@ -499,7 +557,47 @@ impl WasmPlugins {
             errors: Mutex::new(BTreeMap::new()),
             ticking,
             call_timeout: CALL_TIMEOUT,
+            secrets: None,
         })
+    }
+
+    /// Where plugins' secrets are kept (`secrets`): the system keychain, in
+    /// the app. Without one, a plugin's secrets calls are errors.
+    pub fn set_secrets(&mut self, store: Arc<dyn SecretStore>) {
+        self.secrets = Some(store);
+    }
+
+    /// Delete every secret a plugin keeps (Settings' Forget).
+    pub fn clear_secrets(&self, name: &str) -> Result<(), String> {
+        let _guard = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = self.read_registry();
+        let p = reg
+            .plugins
+            .iter_mut()
+            .find(|p| p.manifest.name == name)
+            .ok_or_else(|| format!("{name} isn't installed."))?;
+        let result = self.delete_secrets(p);
+        self.write_registry(&reg)?;
+        result
+    }
+
+    /// Delete a plugin's secrets from the store; the names of any that
+    /// couldn't be deleted stay on it.
+    fn delete_secrets(&self, plugin: &mut Installed) -> Result<(), String> {
+        if plugin.secrets.is_empty() {
+            return Ok(());
+        }
+        let store = self.secrets.as_ref().ok_or("There's no keychain to delete its secrets from.")?;
+        let mut failed = None;
+        let slug = plugin.slug.clone();
+        plugin.secrets.retain(|key| match store.delete(&secret_account(&slug, key)) {
+            Ok(()) => false,
+            Err(e) => {
+                failed = Some(e);
+                true
+            }
+        });
+        failed.map_or(Ok(()), |e| Err(format!("Couldn't delete its secrets: {e}")))
     }
 
     /// How long one call into a plugin may take (60 s unless set; tests shorten it).
@@ -604,6 +702,25 @@ impl WasmPlugins {
             .map_err(|e| format!("The plugin's component can't be loaded: {}", first_line(&e.to_string())))?;
         // It must implement its kind's world, and say what it handles.
         let handles = self.handles(&component, &manifest)?;
+        // What runs by itself has to be an item of its menu that needs no selection.
+        for (trigger, item) in &manifest.triggers {
+            let on = serde_json::to_value(trigger).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+            if manifest.kind != Kind::LibraryAction {
+                return Err(format!("{} has a trigger ({on}), which only a library action can have.", manifest.name));
+            }
+            match handles.menu.iter().find(|m| &m.id == item) {
+                None => {
+                    return Err(format!("{}'s {on} trigger names {item}, which isn't in its menu.", manifest.name));
+                }
+                Some(m) if m.needs_selection => {
+                    return Err(format!(
+                        "{}'s {on} trigger names {item}, which needs books selected; a trigger runs with none.",
+                        manifest.name
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
 
         let _guard = self.list.lock().unwrap_or_else(|e| e.into_inner());
         let mut reg = self.read_registry();
@@ -655,6 +772,8 @@ impl WasmPlugins {
             enabled: previous.is_none_or(|i| reg.plugins[i].enabled),
             handles,
             folders,
+            // Its secrets stay in the keychain through an update.
+            secrets: previous.map(|i| reg.plugins[i].secrets.clone()).unwrap_or_default(),
         };
         match previous {
             Some(i) => reg.plugins[i] = installed.clone(),
@@ -670,6 +789,9 @@ impl WasmPlugins {
         let Some(i) = reg.plugins.iter().position(|p| p.manifest.name == name) else {
             return Err(format!("{name} isn't installed."));
         };
+        // Its secrets go with it; if the keychain won't let go, the plugin
+        // stays so they can still be found.
+        self.delete_secrets(&mut reg.plugins[i])?;
         let slug = reg.plugins.remove(i).slug;
         let _ = std::fs::remove_dir_all(self.dir.join(&slug));
         self.compiled.lock().unwrap_or_else(|e| e.into_inner()).remove(&slug);
@@ -849,6 +971,7 @@ impl WasmPlugins {
             plugin: name.to_owned(),
             capabilities,
             home: installed.as_ref().map(|p| self.home(p)),
+            secrets: self.secrets.clone(),
             folders,
             opened: 0,
             log: Vec::new(),
@@ -1176,6 +1299,18 @@ pub trait LibraryAccess: Send + Sync {
     fn ask_text(&self, _question: &str, _placeholder: &str) -> Option<String> {
         None
     }
+    /// A line typed into a masked field: None when dismissed.
+    fn ask_secret(&self, _question: &str, _placeholder: &str) -> Option<String> {
+        None
+    }
+    /// The books with reading in the reading log.
+    fn reading_books(&self) -> Result<Vec<LoggedBook>, String> {
+        Err("there's no reading log here".into())
+    }
+    /// The reading log's sessions, oldest first.
+    fn reading_sessions(&self) -> Result<Vec<magnitide_core::readlog::Session>, String> {
+        Err("there's no reading log here".into())
+    }
     /// A list to pick from: the indexes picked, or None when dismissed.
     fn select(&self, _question: &str, _items: &[SelectItem], _multiple: bool) -> Option<Vec<u32>> {
         None
@@ -1372,6 +1507,116 @@ impl settings::Host for State {
     }
 }
 
+impl secrets::Host for State {
+    fn get(&mut self, key: String) -> Result<Option<String>, String> {
+        let (home, store) = self.keychain()?;
+        // Only what it put there itself: the registry has the names.
+        let known = {
+            let _guard = home.lock.lock().unwrap_or_else(|e| e.into_inner());
+            read_registry(&home.dir).plugins.iter().any(|p| p.slug == home.slug && p.secrets.contains(&key))
+        };
+        if !known {
+            return Ok(None);
+        }
+        store.get(&secret_account(&home.slug, &key))
+    }
+
+    fn set(&mut self, key: String, value: String) -> Result<(), String> {
+        let (home, store) = self.keychain()?;
+        if key.is_empty() || key.len() > SETTINGS_KEY_LIMIT || key.contains('/') {
+            return Err(format!("a secret's key is 1 to {SETTINGS_KEY_LIMIT} bytes, without a slash"));
+        }
+        if value.is_empty() || value.len() > SECRET_VALUE_LIMIT {
+            return Err(format!("a secret is 1 to {SECRET_VALUE_LIMIT} bytes"));
+        }
+        let _guard = home.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = read_registry(&home.dir);
+        let plugin = reg.plugins.iter_mut().find(|p| p.slug == home.slug).ok_or("the plugin isn't installed")?;
+        if !plugin.secrets.contains(&key) {
+            if plugin.secrets.len() >= SECRETS_LIMIT {
+                return Err(format!("a plugin keeps at most {SECRETS_LIMIT} secrets"));
+            }
+            // The name first: a secret in the keychain that nothing names is never cleaned up.
+            plugin.secrets.push(key.clone());
+            write_registry(&home.dir, &reg)?;
+        }
+        store.set(&secret_account(&home.slug, &key), &value)?;
+        self.log.push(format!("[{}] secrets: kept {key}", self.plugin));
+        Ok(())
+    }
+
+    fn remove(&mut self, key: String) -> Result<(), String> {
+        let (home, store) = self.keychain()?;
+        let _guard = home.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = read_registry(&home.dir);
+        let Some(plugin) = reg.plugins.iter_mut().find(|p| p.slug == home.slug && p.secrets.contains(&key)) else {
+            return Ok(());
+        };
+        store.delete(&secret_account(&home.slug, &key))?;
+        plugin.secrets.retain(|k| k != &key);
+        write_registry(&home.dir, &reg)?;
+        self.log.push(format!("[{}] secrets: removed {key}", self.plugin));
+        Ok(())
+    }
+}
+
+impl State {
+    fn keychain(&self) -> Result<(Home, Arc<dyn SecretStore>), String> {
+        let home = self.home.clone().ok_or("secrets aren't kept while a plugin is being installed")?;
+        let store = self.secrets.clone().ok_or("there's no keychain here to keep secrets in")?;
+        Ok((home, store))
+    }
+}
+
+impl reading::Host for State {
+    fn books(&mut self) -> Result<Vec<reading::LoggedBook>, String> {
+        self.need(Capability::ReadingLog, "read the reading log")?;
+        let lib = self.library.clone().ok_or("no library is open")?;
+        Ok(lib
+            .reading_books()?
+            .into_iter()
+            .map(|b| reading::LoggedBook {
+                document: b.document as u64,
+                book: b.book.map(|id| id as u64),
+                title: b.title,
+                authors: b.authors,
+                percent: b.percent,
+                left_secs: b.left_secs,
+            })
+            .collect())
+    }
+
+    fn sessions(&mut self, document: Option<u64>, since: Option<i64>) -> Result<Vec<reading::Session>, String> {
+        self.need(Capability::ReadingLog, "read the reading log")?;
+        let lib = self.library.clone().ok_or("no library is open")?;
+        Ok(lib
+            .reading_sessions()?
+            .into_iter()
+            .filter(|s| document.is_none_or(|d| s.document as u64 == d) && since.is_none_or(|t| s.ended >= t))
+            .map(|s| reading::Session {
+                document: s.document as u64,
+                source: serde_json::to_value(s.source)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+                device: s.device,
+                started: s.started,
+                ended: s.ended,
+                active_secs: s.active_secs.clamp(0, i64::from(u32::MAX)) as u32,
+                pages: s.pages,
+                start_progress: s.start_progress,
+                end_progress: s.end_progress,
+            })
+            .collect())
+    }
+
+    fn utc_offset(&mut self, at: i64) -> i32 {
+        use chrono::{Local, Offset, TimeZone};
+
+        Local.timestamp_opt(at, 0).single().map_or(0, |t| t.offset().fix().local_minus_utc())
+    }
+}
+
 impl files::Host for State {
     fn pick_folder(&mut self, reason: String) -> Option<String> {
         if let Err(e) = self.need(Capability::UserFiles, "read a folder on this computer") {
@@ -1533,6 +1778,22 @@ impl ui::Host for State {
         self.waited(started);
         self.log.push(format!(
             "[{}] ask: {question} → {}",
+            self.plugin,
+            if answer.is_some() { "answered" } else { "dismissed" }
+        ));
+        answer
+    }
+
+    fn ask_secret(&mut self, question: String, placeholder: String) -> Option<String> {
+        let lib = self.library.clone()?;
+        if question.trim().is_empty() {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let answer = lib.ask_secret(&question, &placeholder);
+        self.waited(started);
+        self.log.push(format!(
+            "[{}] ask-secret: {question} → {}",
             self.plugin,
             if answer.is_some() { "answered" } else { "dismissed" }
         ));

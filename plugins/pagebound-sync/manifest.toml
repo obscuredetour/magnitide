@@ -1,0 +1,11 @@
+name = "Pagebound"
+version = "0.1.0"
+author = "Magnitide"
+description = "Sends the reading your e-reader recorded to Pagebound: each book's progress, a day at a time"
+api = "0.2"
+kind = "library-action"
+capabilities = ["network", "reading-log"]
+component = "plugin.wasm"
+
+[triggers]
+reading-log-changed = "sync"

@@ -72,6 +72,14 @@ fn import_file(app: &AppHandle, file: &Path, device: Option<&Scan>) -> Result<Lo
     let mut log = ReadingLog::open(&log_path(app)?).map_err(|e| e.to_string())?;
     let name = device.map(|s| s.device.name.as_str());
     let report = log.import(source, name, &books).map_err(|e| e.to_string())?;
+    if source == Source::Kobo {
+        // How far each book was when it was closed, for the sittings that
+        // don't say (Kobalt's too: a device's are taken in before Kobo's).
+        // Kobo keeps these only a while, and going without is no failure.
+        if let Err(e) = kobo::marks(file).and_then(|marks| log.mark(&marks)) {
+            eprintln!("reading log: {e}");
+        }
+    }
     // A session that only went on isn't new, but its time is.
     if report.sessions > 0 {
         let _ = app.emit(READING_LOG_CHANGED_EVENT, ());
@@ -106,44 +114,69 @@ pub fn statistics_received(app: &AppHandle, file: &Path) {
     }
 }
 
+/// The log's books, matched to `lib`'s where there's one, and its sessions.
+fn read(path: &Path, lib: Option<&crate::Loaded>) -> magnitide_core::Result<ReadingLogData> {
+    if !path.is_file() {
+        return Ok(ReadingLogData { books: Vec::new(), sessions: Vec::new() });
+    }
+    let log = ReadingLog::open(path)?;
+    let documents = log.documents()?;
+    let matched = match lib {
+        Some(lib) => {
+            let fingerprints = match &lib.native {
+                Some(native) => native.lock().unwrap_or_else(|e| e.into_inner()).fingerprints()?,
+                None => HashMap::new(),
+            };
+            readlog::match_books(&documents, &fingerprints, &lib.catalog)
+        }
+        None => vec![None; documents.len()],
+    };
+    let books = documents
+        .into_iter()
+        .zip(matched)
+        .map(|(d, book_id)| LoggedBook {
+            id: d.id,
+            book_id,
+            title: d.document.title,
+            authors: d.document.authors,
+            percent: d.document.percent,
+            left_secs: d.document.left_secs,
+        })
+        .collect();
+    Ok(ReadingLogData { books, sessions: log.sessions()? })
+}
+
 /// The reading log, its books matched to the open library's.
 #[tauri::command]
 pub async fn reading_log(app: AppHandle, state: State<'_, AppState>) -> CmdResult<ReadingLogData> {
     let path = log_path(&app)?;
     let lib = state.current();
-    tauri::async_runtime::spawn_blocking(move || {
-        if !path.is_file() {
-            return Ok(ReadingLogData { books: Vec::new(), sessions: Vec::new() });
-        }
-        let log = ReadingLog::open(&path)?;
-        let documents = log.documents()?;
-        let matched = match &lib {
-            Some(lib) => {
-                let fingerprints = match &lib.native {
-                    Some(native) => native.lock().unwrap_or_else(|e| e.into_inner()).fingerprints()?,
-                    None => HashMap::new(),
-                };
-                readlog::match_books(&documents, &fingerprints, &lib.catalog)
-            }
-            None => vec![None; documents.len()],
-        };
-        let books = documents
-            .into_iter()
-            .zip(matched)
-            .map(|(d, book_id)| LoggedBook {
-                id: d.id,
-                book_id,
-                title: d.document.title,
-                authors: d.document.authors,
-                percent: d.document.percent,
-                left_secs: d.document.left_secs,
-            })
-            .collect();
-        Ok(ReadingLogData { books, sessions: log.sessions()? })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e: magnitide_core::Error| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || read(&path, lib.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// The reading log as a library action reads it (the `reading-log`
+/// capability): its books matched to `lib`'s, and its sessions. Blocking.
+pub fn load(
+    app: &AppHandle,
+    lib: Option<&crate::Loaded>,
+) -> Result<(Vec<magnitide_plugins_wasm::LoggedBook>, Vec<Session>), String> {
+    let data = read(&log_path(app)?, lib).map_err(|e| e.to_string())?;
+    let books = data
+        .books
+        .into_iter()
+        .map(|b| magnitide_plugins_wasm::LoggedBook {
+            document: b.id,
+            book: b.book_id,
+            title: b.title,
+            authors: b.authors,
+            percent: b.percent,
+            left_secs: b.left_secs,
+        })
+        .collect();
+    Ok((books, data.sessions))
 }
 
 /// Import a file picked by hand: KOReader's statistics (`statistics.sqlite3`),

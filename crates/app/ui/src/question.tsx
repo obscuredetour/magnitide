@@ -18,6 +18,8 @@ type Request = {
   choices: string[];
   /** Set for a text question. */
   placeholder: string | null;
+  /** The text is a secret: typed into a masked field. */
+  secret?: boolean;
   /** Set for a list to pick from. */
   items?: NativeSelectItem[] | null;
   /** Whether several rows of `items` may be picked. */
@@ -126,6 +128,9 @@ function QuestionDialog(props: { request: Request }) {
         <Show when={!items() && props.request.placeholder !== null}>
           <input
             ref={(el) => (first = el)}
+            type={props.request.secret ? 'password' : 'text'}
+            autocomplete="off"
+            spellcheck={false}
             class="mt-3 h-8 w-full rounded-control border border-line bg-field px-2.5 text-sm outline-none focus:border-focus focus:ring-3 focus:ring-focus/20"
             aria-label={props.request.question}
             placeholder={props.request.placeholder ?? ''}

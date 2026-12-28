@@ -1,8 +1,10 @@
 # What Magnitide reads when the plugin is added. `kind` must match the world
 # the component implements (src/lib.rs); `capabilities` lists what it may do:
 # "network" (http); for library actions, "write-library" (edit and add books),
-# "read-files" (the library's book files) and "user-files" (folders on the
-# computer that the user chooses).
+# "read-files" (the library's book files), "user-files" (folders on the
+# computer that the user chooses) and "reading-log" (when books were read).
+# A library action can add, at the file's end, a [triggers] table naming a
+# menu item to run by itself: reading-log-changed = "sync".
 name = "My Plugin"
 version = "0.1.0"
 author = ""

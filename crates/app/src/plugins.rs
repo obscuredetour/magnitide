@@ -74,6 +74,8 @@ pub struct NativeQuestion {
     question: String,
     choices: Vec<String>,
     placeholder: Option<String>,
+    /// The text is a secret: typed into a masked field.
+    secret: bool,
     items: Option<Vec<NativeSelectItem>>,
     /// Whether several rows of `items` may be picked.
     multiple: bool,
@@ -94,6 +96,7 @@ enum Answer {
 enum Asking<'a> {
     Choices(&'a [String]),
     Text(&'a str),
+    Secret(&'a str),
     List(&'a [NativeSelectItem], bool),
 }
 
@@ -405,12 +408,33 @@ pub fn create(app: &AppHandle) -> Plugins {
 /// problem as the error of the folder itself.
 pub fn create_native(app: &AppHandle) -> WasmPlugins {
     let dir = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from(".")).join("plugins");
-    match WasmPlugins::new(dir.clone()) {
+    let mut plugins = match WasmPlugins::new(dir.clone()) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("plugins: {e}");
             WasmPlugins::new(std::env::temp_dir().join("magnitide-plugins")).unwrap_or_else(|e| panic!("{e}"))
         }
+    };
+    plugins.set_secrets(Arc::new(PluginSecrets(app.clone())));
+    plugins
+}
+
+/// Plugins' secrets: in the system keychain with the app's own, each under
+/// an account name of the plugin's (`plugin/<slug>/<key>`). Reached only
+/// when a plugin asks, which is off the main thread.
+struct PluginSecrets(AppHandle);
+
+impl magnitide_plugins_wasm::SecretStore for PluginSecrets {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        self.0.state::<crate::keys::Secrets>().keychain()?.get(account)
+    }
+
+    fn set(&self, account: &str, secret: &str) -> Result<(), String> {
+        self.0.state::<crate::keys::Secrets>().keychain()?.set(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> Result<(), String> {
+        self.0.state::<crate::keys::Secrets>().keychain()?.delete(account)
     }
 }
 
@@ -800,9 +824,14 @@ pub async fn install_native_plugin(app: AppHandle, path: String) -> CmdResult<Na
 
 #[tauri::command]
 pub async fn remove_native_plugin(app: AppHandle, name: String) -> CmdResult<Vec<NativePlugin>> {
-    let plugins = app.state::<WasmPlugins>();
-    plugins.remove(&name)?;
-    Ok(plugins.list())
+    // Off the main thread: its secrets are deleted from the keychain.
+    tauri::async_runtime::spawn_blocking(move || {
+        let plugins = app.state::<WasmPlugins>();
+        plugins.remove(&name)?;
+        Ok(plugins.list())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -856,6 +885,18 @@ pub async fn revoke_native_plugin_folder(app: AppHandle, name: String, folder: S
 #[tauri::command]
 pub async fn native_plugin_settings(app: AppHandle, name: String) -> CmdResult<Vec<String>> {
     app.state::<WasmPlugins>().settings_keys(&name)
+}
+
+/// Delete the secrets a Magnitide plugin keeps in the keychain.
+#[tauri::command]
+pub async fn clear_native_plugin_secrets(app: AppHandle, name: String) -> CmdResult<Vec<NativePlugin>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let plugins = app.state::<WasmPlugins>();
+        plugins.clear_secrets(&name)?;
+        Ok(plugins.list())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Forget everything a Magnitide plugin kept in its settings.
@@ -990,9 +1031,10 @@ impl AppLibrary {
                     _ => Vec::new(),
                 },
                 placeholder: match asking {
-                    Asking::Text(placeholder) => Some(placeholder.to_owned()),
+                    Asking::Text(placeholder) | Asking::Secret(placeholder) => Some(placeholder.to_owned()),
                     _ => None,
                 },
+                secret: matches!(asking, Asking::Secret(_)),
                 items: match asking {
                     Asking::List(items, _) => Some(items.to_vec()),
                     _ => None,
@@ -1081,6 +1123,22 @@ impl LibraryAccess for AppLibrary {
             Answer::Text(t) => Some(t),
             _ => None,
         }
+    }
+
+    fn ask_secret(&self, question: &str, placeholder: &str) -> Option<String> {
+        match self.question(question, Asking::Secret(placeholder))? {
+            Answer::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    fn reading_books(&self) -> Result<Vec<magnitide_plugins_wasm::LoggedBook>, String> {
+        let lib = self.app.state::<AppState>().current().filter(|c| c.root == self.root);
+        Ok(crate::reading_log::load(&self.app, lib.as_deref())?.0)
+    }
+
+    fn reading_sessions(&self) -> Result<Vec<magnitide_core::readlog::Session>, String> {
+        Ok(crate::reading_log::load(&self.app, None)?.1)
     }
 
     fn select(&self, question: &str, items: &[NativeSelectItem], multiple: bool) -> Option<Vec<u32>> {

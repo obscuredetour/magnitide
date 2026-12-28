@@ -21,6 +21,7 @@ import {
   type NativeCapability,
   type NativeKind,
   type NativePlugin,
+  type NativeTrigger,
   type PluginHostChoice,
   type PluginKind,
   type PluginsStatus,
@@ -62,6 +63,12 @@ const NATIVE_CAPABILITIES: Record<NativeCapability, string> = {
   'write-library': 'edits books',
   'read-files': 'reads book files',
   'user-files': 'reads folders you choose',
+  'reading-log': 'reads your reading log',
+};
+
+/** When a plugin runs by itself, as Settings says it. */
+const NATIVE_TRIGGERS: Record<NativeTrigger, string> = {
+  'reading-log-changed': 'when the reading log gains reading',
 };
 
 const PLUGIN_KINDS: Record<PluginKind, string> = {
@@ -303,7 +310,10 @@ function NativePlugins(props: {
   const remove = async (p: NativePlugin) => {
     const ok = await confirm({
       title: `Remove ${p.manifest.name}?`,
-      message: () => 'The plugin is deleted from Magnitide.',
+      message: () =>
+        p.secrets.length
+          ? 'The plugin is deleted from Magnitide, with what it keeps in the system keychain.'
+          : 'The plugin is deleted from Magnitide.',
       confirm: 'Remove',
       danger: true,
     });
@@ -334,6 +344,16 @@ function NativePlugins(props: {
       );
     }
   });
+
+  const signOut = async (p: NativePlugin) => {
+    const ok = await confirm({
+      title: `Delete what ${p.manifest.name} keeps in the keychain?`,
+      message: () => 'Its saved sign-in or keys are deleted. It will ask for them again when it needs them.',
+      confirm: 'Delete',
+      danger: true,
+    });
+    if (ok) void run(() => api.clearNativePluginSecrets(p.manifest.name));
+  };
 
   const forget = async (p: NativePlugin) => {
     const name = p.manifest.name;
@@ -411,6 +431,25 @@ function NativePlugins(props: {
                         </p>
                       )}
                     </For>
+                    <For each={Object.entries(p.manifest.triggers) as [NativeTrigger, string][]}>
+                      {([trigger, id]) => (
+                        <p>
+                          Runs {p.handles.menu.find((m) => m.id === id)?.text ?? id} by itself{' '}
+                          {NATIVE_TRIGGERS[trigger]}
+                        </p>
+                      )}
+                    </For>
+                    <Show when={p.secrets.length}>
+                      <p class="flex items-baseline gap-2">
+                        <span>
+                          Keeps {p.secrets.length === 1 ? '1 secret' : `${p.secrets.length} secrets`} in the system
+                          keychain
+                        </span>
+                        <button class="shrink-0 text-accent hover:underline" onClick={() => void signOut(p)}>
+                          Delete
+                        </button>
+                      </p>
+                    </Show>
                     <Show when={kept()[p.manifest.name]}>
                       {(n) => (
                         <p class="flex items-baseline gap-2">

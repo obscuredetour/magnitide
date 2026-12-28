@@ -6,8 +6,10 @@
 //!
 //! Beyond what's used here: `library::add_book` and `library::find`,
 //! `files::pick_folder`/`list_folder`/`read_all`/`open`, `ui::select` for a
-//! list to pick from, and `settings::get`/`set` for what to remember
-//! between runs (docs/plugin-api.md in the Magnitide repository).
+//! list to pick from, `settings::get`/`set` for what to remember between
+//! runs, `secrets::get`/`set` and `ui::ask_secret` for a sign-in, and
+//! `reading::books`/`sessions` for the reading log ("reading-log")
+//! (docs/plugin-api.md in the Magnitide repository).
 
 use magnitide_plugin_sdk::prelude::*;
 

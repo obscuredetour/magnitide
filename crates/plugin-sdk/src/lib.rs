@@ -53,6 +53,7 @@ pub mod import_hook_bindings {
             "magnitide:plugin/log@0.1.0": crate::bindings::magnitide::plugin::log,
             "magnitide:plugin/http@0.1.0": crate::bindings::magnitide::plugin::http,
             "magnitide:plugin/settings@0.1.0": crate::bindings::magnitide::plugin::settings,
+            "magnitide:plugin/secrets@0.1.0": crate::bindings::magnitide::plugin::secrets,
         },
     });
 }
@@ -70,6 +71,7 @@ pub mod file_metadata_bindings {
             "magnitide:plugin/log@0.1.0": crate::bindings::magnitide::plugin::log,
             "magnitide:plugin/http@0.1.0": crate::bindings::magnitide::plugin::http,
             "magnitide:plugin/settings@0.1.0": crate::bindings::magnitide::plugin::settings,
+            "magnitide:plugin/secrets@0.1.0": crate::bindings::magnitide::plugin::secrets,
         },
     });
 }
@@ -87,6 +89,7 @@ pub mod library_action_bindings {
             "magnitide:plugin/log@0.1.0": crate::bindings::magnitide::plugin::log,
             "magnitide:plugin/http@0.1.0": crate::bindings::magnitide::plugin::http,
             "magnitide:plugin/settings@0.1.0": crate::bindings::magnitide::plugin::settings,
+            "magnitide:plugin/secrets@0.1.0": crate::bindings::magnitide::plugin::secrets,
         },
     });
 }
@@ -141,13 +144,13 @@ pub mod prelude {
         SeriesValue,
     };
     pub use crate::ui::SelectItem;
-    pub use crate::{files, http, log, settings, ui};
+    pub use crate::{files, http, log, reading, secrets, settings, ui};
 }
 
 /// What the user sees of a running library action: progress, and questions.
 pub mod ui {
     pub use crate::library_action_bindings::magnitide::plugin::ui::{
-        SelectItem, ask, ask_text, progress, select, status,
+        SelectItem, ask, ask_secret, ask_text, progress, select, status,
     };
 
     /// A yes-or-no question; false when dismissed.
@@ -170,6 +173,27 @@ pub mod ui {
 /// What the plugin remembers between calls: text by key. Not for secrets.
 pub mod settings {
     pub use crate::bindings::magnitide::plugin::settings::{get, keys, remove, set};
+}
+
+/// Secrets the plugin keeps between calls, in the system keychain: a
+/// sign-in's token, an API key. An error where there's no keychain.
+pub mod secrets {
+    pub use crate::bindings::magnitide::plugin::secrets::{get, remove, set};
+}
+
+/// The reading log: when books were read and for how long (the
+/// `reading-log` capability; library actions only).
+pub mod reading {
+    pub use crate::library_action_bindings::magnitide::plugin::reading::{
+        LoggedBook, Session, books, sessions, utc_offset,
+    };
+
+    /// The day a moment falls on for the user, as days since 1970-01-01 in
+    /// their own time, with the day starting `day_starts_secs` after
+    /// midnight (4 × 3600 puts reading past midnight on the day before).
+    pub fn local_day(at: i64, day_starts_secs: i64) -> i64 {
+        (at + i64::from(utc_offset(at)) - day_starts_secs).div_euclid(86_400)
+    }
 }
 
 /// Folders on the computer the user gave the plugin, to read (the

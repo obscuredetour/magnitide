@@ -2,8 +2,8 @@
 /// a WIT toolchain. Versioned apart from the app; a plugin names the version
 /// it was built for in its manifest (`api`). The API only grows, so the
 /// package stays 0.1.0 and a plugin built for an older `api` still links:
-/// `api = "0.2"` added `settings`, `files`, `library.find`,
-/// `library.add-book` and `ui.select`.
+/// `api = "0.2"` added `settings`, `secrets`, `files`, `reading`,
+/// `library.find`, `library.add-book`, `ui.select` and `ui.ask-secret`.
 package magnitide:plugin@0.1.0;
 
 /// Book data, as Magnitide's metadata lookup uses it.
@@ -111,6 +111,70 @@ interface settings {
     set: func(key: string, value: string) -> result<_, string>;
     remove: func(key: string);
     keys: func() -> list<string>;
+}
+
+/// Secrets the plugin keeps between calls (a sign-in's token, an API key):
+/// text by key, in the system keychain (the macOS Keychain, Windows
+/// Credential Manager, the Secret Service on Linux), never in a file. Its
+/// own only: no plugin reads another's. Needs no capability. Removing the
+/// plugin deletes them, and Settings › Plugins can. Where no keychain is
+/// reachable every call is an error: ask again each run rather than keep
+/// the secret somewhere else. Keep the least that does the job (a token
+/// that can be revoked, not a password).
+interface secrets {
+    get: func(key: string) -> result<option<string>, string>;
+    /// A key is at most 128 bytes, a value 1024, and there are at most 32.
+    set: func(key: string, value: string) -> result<_, string>;
+    remove: func(key: string) -> result<_, string>;
+}
+
+/// The reading log: when books were read and for how long, as the reading
+/// software on e-readers recorded it. It's the user's, not a library's, so
+/// it holds reading of books the open library doesn't have. Needs the
+/// `reading-log` capability. Nothing here writes.
+interface reading {
+    /// A book with reading in the log.
+    record logged-book {
+        /// Names it in `session.document`.
+        document: u64,
+        /// The open library's book, when it's one of them.
+        book: option<u64>,
+        /// As the reader had them.
+        title: string,
+        authors: list<string>,
+        /// How far through it the reader last was (0–100), where it said.
+        percent: option<u8>,
+        /// How long the reader reckons the rest will take, where it does.
+        left-secs: option<u32>,
+    }
+
+    /// One sitting with one book.
+    record session {
+        document: u64,
+        /// What recorded it: "koreader", "kobalt" or "kobo".
+        source: string,
+        /// The e-reader's name, if known.
+        device: option<string>,
+        /// Seconds since 1970 (UTC).
+        started: s64,
+        ended: s64,
+        /// Time spent on pages, without the pauses between them.
+        active-secs: u32,
+        /// Different pages read.
+        pages: u32,
+        /// 0–1 through the book, where the reader knew its length.
+        start-progress: option<f64>,
+        end-progress: option<f64>,
+    }
+
+    books: func() -> result<list<logged-book>, string>;
+    /// Sessions, oldest first: of one book or of all, that ended at or
+    /// after `since` (seconds since 1970) when given.
+    sessions: func(document: option<u64>, since: option<s64>) -> result<list<session>, string>;
+    /// How far the user's clock is ahead of UTC at a moment, in seconds
+    /// (negative west of Greenwich): what turns a session's time into the
+    /// day it was read on.
+    utc-offset: func(at: s64) -> s32;
 }
 
 /// Folders on this computer the user gave the plugin, to read. Needs the
@@ -370,6 +434,10 @@ interface ui {
     ask: func(question: string, choices: list<string>) -> option<u32>;
     /// Ask for a line of text; none when dismissed.
     ask-text: func(question: string, placeholder: string) -> option<string>;
+    /// Ask for a line that mustn't be read over a shoulder (a password, a
+    /// token): typed into a masked field, and kept out of the plugin's log.
+    /// None when dismissed.
+    ask-secret: func(question: string, placeholder: string) -> option<string>;
 
     /// A row of a list to pick from.
     record select-item {
@@ -408,6 +476,10 @@ interface library-action {
 
     /// Run the item on the selected books (in list order). Returns a line
     /// to show when done ("Tagged 12 books"); an error is shown as one.
+    ///
+    /// An item can also run by itself: the manifest's `[triggers]` table
+    /// names the item to run when something happens
+    /// (`reading-log-changed = "sync"`), with no selection.
     run: func(item: string, selection: list<u64>) -> result<string, string>;
 }
 
@@ -416,6 +488,7 @@ world metadata-source-plugin {
     import log;
     import http;
     import settings;
+    import secrets;
     export metadata-source;
 }
 
@@ -424,6 +497,7 @@ world import-hook-plugin {
     import log;
     import http;
     import settings;
+    import secrets;
     export import-hook;
 }
 
@@ -432,6 +506,7 @@ world file-metadata-plugin {
     import log;
     import http;
     import settings;
+    import secrets;
     export file-metadata;
 }
 
@@ -440,8 +515,10 @@ world library-action-plugin {
     import log;
     import http;
     import settings;
+    import secrets;
     import library;
     import ui;
     import files;
+    import reading;
     export library-action;
 }

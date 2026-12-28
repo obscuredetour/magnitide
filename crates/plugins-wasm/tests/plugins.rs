@@ -32,13 +32,18 @@ fn mgp(dir: &Path, name: &str, capabilities: &str) -> PathBuf {
 }
 
 fn mgp_of(dir: &Path, fixture: &str, kind: &str, name: &str, capabilities: &str) -> PathBuf {
+    mgp_with(dir, fixture, kind, name, capabilities, "")
+}
+
+/// As `mgp_of`, with more TOML at the manifest's end (its tables).
+fn mgp_with(dir: &Path, fixture: &str, kind: &str, name: &str, capabilities: &str, more: &str) -> PathBuf {
     let path = dir.join(format!("{name}.mgp"));
     let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
     let opts = zip::write::SimpleFileOptions::default();
     zip.start_file("manifest.toml", opts).unwrap();
     write!(
         zip,
-        "name = \"{name}\"\nversion = \"1.2.3\"\nauthor = \"Magnitide\"\ndescription = \"Answers from memory\"\napi = \"0.2\"\nkind = \"{kind}\"\ncapabilities = {capabilities}\ncomponent = \"plugin.wasm\"\n"
+        "name = \"{name}\"\nversion = \"1.2.3\"\nauthor = \"Magnitide\"\ndescription = \"Answers from memory\"\napi = \"0.2\"\nkind = \"{kind}\"\ncapabilities = {capabilities}\ncomponent = \"plugin.wasm\"\n{more}"
     )
     .unwrap();
     zip.start_file("plugin.wasm", opts).unwrap();
@@ -364,6 +369,37 @@ struct FakeLibrary {
     picks: std::sync::Mutex<std::collections::VecDeque<Option<Vec<u32>>>>,
     /// Books added: the files' names and text, the title given, whether to join.
     added: std::sync::Mutex<Vec<AddedBook>>,
+    /// What the user types when asked for a secret.
+    secret: std::sync::Mutex<Option<String>>,
+    /// The reading log's sessions: (document, started, minutes, progress reached).
+    sessions: std::sync::Mutex<Vec<(i64, i64, i64, f64)>>,
+}
+
+/// A keychain in memory.
+#[derive(Default)]
+struct FakeKeychain {
+    secrets: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// Refuses to delete.
+    stuck: std::sync::atomic::AtomicBool,
+}
+
+impl magnitide_plugins_wasm::SecretStore for FakeKeychain {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        Ok(self.secrets.lock().unwrap().get(account).cloned())
+    }
+
+    fn set(&self, account: &str, secret: &str) -> Result<(), String> {
+        self.secrets.lock().unwrap().insert(account.to_owned(), secret.to_owned());
+        Ok(())
+    }
+
+    fn delete(&self, account: &str) -> Result<(), String> {
+        if self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the keychain is locked".into());
+        }
+        self.secrets.lock().unwrap().remove(account);
+        Ok(())
+    }
 }
 
 impl FakeLibrary {
@@ -400,6 +436,8 @@ impl FakeLibrary {
             lists: Default::default(),
             picks: Default::default(),
             added: Default::default(),
+            secret: Default::default(),
+            sessions: Default::default(),
         }
     }
 }
@@ -513,6 +551,44 @@ impl magnitide_plugins_wasm::LibraryAccess for FakeLibrary {
         self.picks.lock().unwrap().pop_front().flatten()
     }
 
+    fn ask_secret(&self, question: &str, placeholder: &str) -> Option<String> {
+        self.questions.lock().unwrap().push(format!("{question} ({placeholder}, masked)"));
+        self.secret.lock().unwrap().clone()
+    }
+
+    /// Dune (in the library) and a book the library doesn't have.
+    fn reading_books(&self) -> Result<Vec<magnitide_plugins_wasm::LoggedBook>, String> {
+        let book = |document, book, title: &str, percent| magnitide_plugins_wasm::LoggedBook {
+            document,
+            book,
+            title: title.into(),
+            authors: vec![],
+            percent: Some(percent),
+            left_secs: None,
+        };
+        Ok(vec![book(10, Some(1), "Dune", 40), book(11, None, "Solaris", 5)])
+    }
+
+    fn reading_sessions(&self) -> Result<Vec<magnitide_core::readlog::Session>, String> {
+        Ok(self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|&(document, started, minutes, reached)| magnitide_core::readlog::Session {
+                document,
+                source: magnitide_core::readlog::Source::KoReader,
+                device: Some("Kobo".into()),
+                started,
+                ended: started + minutes * 60,
+                active_secs: minutes * 60,
+                pages: 10,
+                start_progress: None,
+                end_progress: Some(reached),
+            })
+            .collect())
+    }
+
     fn pick_folder(&self, reason: &str) -> Option<PathBuf> {
         self.folder_reasons.lock().unwrap().push(reason.to_owned());
         self.folder.lock().unwrap().clone()
@@ -542,6 +618,167 @@ impl magnitide_plugins_wasm::LibraryAccess for FakeLibrary {
         books.push(magnitide_catalog::Book { id, title: title.unwrap_or_default(), ..Default::default() });
         Ok(magnitide_plugins_wasm::BookAdded::New(id))
     }
+}
+
+#[test]
+fn a_library_action_keeps_secrets_in_the_keychain() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Arc::new(FakeLibrary::new(&dir.path().join("library")));
+    let mgp = |name: &str| mgp_of(dir.path(), "test-library-action", "library-action", name, "[]");
+
+    // Nowhere to keep them: an error the plugin can show, not a file.
+    let bare = WasmPlugins::new(dir.path().join("bare")).unwrap();
+    bare.install(&mgp("Keeper")).unwrap();
+    *lib.secret.lock().unwrap() = Some("s3cret-token".into());
+    let nowhere = bare.run_action("Keeper", "signin", &[], lib.clone()).unwrap_err();
+    assert!(nowhere.contains("no keychain"), "{nowhere}");
+
+    let keychain = Arc::new(FakeKeychain::default());
+    let mut plugins = WasmPlugins::new(dir.path().join("plugins")).unwrap();
+    plugins.set_secrets(keychain.clone());
+    let run = |name: &str, item: &str| plugins.run_action(name, item, &[], lib.clone()).map(|r| r.summary);
+    let kept = || keychain.secrets.lock().unwrap().clone();
+    plugins.install(&mgp("Keeper")).unwrap();
+    plugins.install(&mgp("Other")).unwrap();
+
+    // Dismissed: nothing kept.
+    *lib.secret.lock().unwrap() = None;
+    assert_eq!(run("Keeper", "signin").unwrap_err(), "No token was given.");
+    assert_eq!(run("Keeper", "whoami").unwrap(), "Signed out");
+    assert!(kept().is_empty());
+
+    // Typed into a masked field, kept under the plugin's own name, and out of the log and the plugins folder.
+    *lib.secret.lock().unwrap() = Some("s3cret-token".into());
+    assert_eq!(run("Keeper", "signin").unwrap(), "Signed in");
+    assert_eq!(lib.questions.lock().unwrap().last().unwrap(), "Your token? (token, masked)");
+    assert_eq!(kept(), [("plugin/keeper/token".to_owned(), "s3cret-token".to_owned())].into());
+    assert_eq!(run("Keeper", "whoami").unwrap(), "Signed in, with a token of 12 characters");
+    assert!(!plugins.log("Keeper").iter().any(|l| l.contains("s3cret")), "{:?}", plugins.log("Keeper"));
+    let on_disk = std::fs::read_to_string(dir.path().join("plugins/plugins.json")).unwrap();
+    assert!(on_disk.contains("\"token\"") && !on_disk.contains("s3cret"), "the name is recorded, not the secret");
+    let named = |name: &str| plugins.list().into_iter().find(|p| p.manifest.name == name).unwrap().secrets;
+    assert_eq!(named("Keeper"), ["token"]);
+
+    // Another plugin sees none of it, even one filed under its own name by someone else.
+    assert_eq!(run("Other", "whoami").unwrap(), "Signed out");
+    keychain.secrets.lock().unwrap().insert("plugin/other/token".into(), "planted".into());
+    assert_eq!(run("Other", "whoami").unwrap(), "Signed out", "only what it kept itself");
+    keychain.secrets.lock().unwrap().remove("plugin/other/token");
+
+    // An update keeps it; the plugin can remove it; Settings can clear it.
+    plugins.install(&mgp("Keeper")).unwrap();
+    assert_eq!(run("Keeper", "whoami").unwrap(), "Signed in, with a token of 12 characters");
+    assert_eq!(run("Keeper", "signout").unwrap(), "Signed out");
+    assert!(kept().is_empty() && named("Keeper").is_empty());
+    assert_eq!(run("Keeper", "signin").unwrap(), "Signed in");
+    plugins.clear_secrets("Keeper").unwrap();
+    assert!(kept().is_empty() && named("Keeper").is_empty());
+
+    // Removing the plugin deletes its secrets; if the keychain won't, the plugin stays to try again.
+    assert_eq!(run("Keeper", "signin").unwrap(), "Signed in");
+    keychain.stuck.store(true, Ordering::SeqCst);
+    let stuck = plugins.remove("Keeper").unwrap_err();
+    assert!(stuck.contains("the keychain is locked"), "{stuck}");
+    assert_eq!(named("Keeper"), ["token"]);
+    keychain.stuck.store(false, Ordering::SeqCst);
+    plugins.remove("Keeper").unwrap();
+    assert!(kept().is_empty());
+}
+
+#[test]
+fn a_library_action_reads_the_reading_log_and_runs_on_a_trigger() {
+    use std::sync::Arc;
+
+    use magnitide_plugins_wasm::Trigger;
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugins = WasmPlugins::new(dir.path().join("plugins")).unwrap();
+    let lib = Arc::new(FakeLibrary::new(&dir.path().join("library")));
+    let run = || plugins.run_action("Log", "reading", &[], lib.clone()).map(|r| r.summary);
+    let mgp = |caps: &str, more: &str| mgp_with(dir.path(), "test-library-action", "library-action", "Log", caps, more);
+    // Noon UTC on three days running: whatever the clock's zone (it's at most
+    // 14 hours off), with the day starting at 4 AM each is a day of its own.
+    let noon = |day: i64| 1_750_000_000 / 86_400 * 86_400 + day * 86_400 + 12 * 3600;
+    *lib.sessions.lock().unwrap() = vec![(10, noon(0), 30, 0.2), (10, noon(1), 45, 0.4), (11, noon(1), 5, 0.05)];
+
+    // The log is the user's: not read without the capability.
+    plugins.install(&mgp("[]", "")).unwrap();
+    let refused = run().unwrap_err();
+    assert!(refused.contains("capabilities = [\"reading-log\"]"), "{refused}");
+
+    plugins.install(&mgp("[\"reading-log\"]", "")).unwrap();
+    assert_eq!(
+        run().unwrap(),
+        "Dune: 75 min over 2 sittings on 2 days, to 40%; \
+         Solaris (not in the library): 5 min over 1 sitting on 1 day, to 5%"
+    );
+    // It remembered where it got to: only what was read since.
+    assert_eq!(run().unwrap(), "Nothing new");
+    lib.sessions.lock().unwrap().push((10, noon(2), 20, 0.5));
+    assert_eq!(run().unwrap(), "Dune: 20 min over 1 sitting on 1 day, to 50%");
+
+    // A trigger names the menu item to run by itself.
+    let p = plugins.install(&mgp("[\"reading-log\"]", "[triggers]\nreading-log-changed = \"reading\"\n")).unwrap();
+    assert_eq!(p.manifest.triggers, [(Trigger::ReadingLogChanged, "reading".to_owned())].into());
+    // One that isn't in the menu, needs a selection, or sits on another kind of plugin is refused.
+    let missing = plugins.install(&mgp("[]", "[triggers]\nreading-log-changed = \"nope\"\n")).unwrap_err();
+    assert!(missing.contains("isn't in its menu"), "{missing}");
+    let selecting = plugins.install(&mgp("[]", "[triggers]\nreading-log-changed = \"read\"\n")).unwrap_err();
+    assert!(selecting.contains("needs books selected"), "{selecting}");
+    let unknown = plugins.install(&mgp("[]", "[triggers]\nfull-moon = \"reading\"\n")).unwrap_err();
+    assert!(unknown.contains("manifest.toml is invalid"), "{unknown}");
+    let source = mgp_with(
+        dir.path(),
+        "test-source",
+        "metadata-source",
+        "Src",
+        "[]",
+        "[triggers]\nreading-log-changed = \"x\"\n",
+    );
+    assert!(plugins.install(&source).unwrap_err().contains("only a library action"));
+    assert_eq!(plugins.list()[0].manifest.triggers.len(), 1, "a refused update leaves the plugin as it was");
+}
+
+/// The Pagebound plugin (plugins/pagebound-sync), built by
+/// scripts/build-plugin.sh, as far as it goes without the network: it
+/// installs with its trigger, sends nothing by itself before the user has
+/// reviewed a sync, and wants a sign-in before it asks Pagebound anything.
+#[cfg(unix)]
+#[test]
+fn the_pagebound_plugin_waits_for_a_review_and_a_sign_in() {
+    use std::sync::Arc;
+
+    use magnitide_plugins_wasm::Trigger;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let status = std::process::Command::new("sh")
+        .arg(root.join("scripts/build-plugin.sh"))
+        .arg("plugins/pagebound-sync")
+        .status()
+        .expect("sh runs");
+    assert!(status.success(), "the plugin builds");
+    let dir = tempfile::tempdir().unwrap();
+    let mut plugins = WasmPlugins::new(dir.path().join("plugins")).unwrap();
+    let keychain = Arc::new(FakeKeychain::default());
+    plugins.set_secrets(keychain.clone());
+    let lib = Arc::new(FakeLibrary::new(&dir.path().join("library")));
+    let installed = plugins.install(&root.join("target/plugins/pagebound-sync.mgp")).unwrap();
+    assert_eq!(installed.manifest.capabilities, [Capability::Network, Capability::ReadingLog]);
+    assert_eq!(installed.manifest.triggers, [(Trigger::ReadingLogChanged, "sync".to_owned())].into());
+    let run = |item: &str| plugins.run_action("Pagebound", item, &[], lib.clone()).map(|r| r.summary);
+
+    *lib.sessions.lock().unwrap() = vec![(10, 1_750_000_000, 30, 0.2)];
+    assert_eq!(run("sync").unwrap(), "Nothing sent to Pagebound: use Review and Sync… once first");
+    let unsigned = run("review").unwrap_err();
+    assert!(unsigned.contains("Sign in to Pagebound first"), "{unsigned}");
+    // Sign-in dismissed at the email: nothing asked for, nothing kept.
+    assert_eq!(run("signin").unwrap(), "Not signed in");
+    assert!(keychain.secrets.lock().unwrap().is_empty());
+    assert_eq!(run("signout").unwrap(), "Signed out of Pagebound");
+    assert!(plugins.log("Pagebound").iter().all(|l| !l.contains("http")), "no request was made");
 }
 
 #[test]

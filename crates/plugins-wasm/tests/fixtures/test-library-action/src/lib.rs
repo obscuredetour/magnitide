@@ -17,6 +17,10 @@ impl LibraryAction for Actions {
             MenuItem { id: "bring".into(), text: "Bring In Books".into(), needs_selection: false },
             MenuItem { id: "probe".into(), text: "Read a File".into(), needs_selection: false },
             MenuItem { id: "forget".into(), text: "Forget the Folder".into(), needs_selection: false },
+            MenuItem { id: "signin".into(), text: "Sign In".into(), needs_selection: false },
+            MenuItem { id: "whoami".into(), text: "Signed In?".into(), needs_selection: false },
+            MenuItem { id: "signout".into(), text: "Sign Out".into(), needs_selection: false },
+            MenuItem { id: "reading".into(), text: "Sum Up Reading".into(), needs_selection: false },
             MenuItem { id: "fail".into(), text: "Fail".into(), needs_selection: false },
             MenuItem { id: "loop".into(), text: "Loop".into(), needs_selection: false },
         ]
@@ -158,6 +162,48 @@ impl LibraryAction for Actions {
             "forget" => {
                 settings::remove("folder");
                 Ok(format!("Remembering: {}", settings::keys().join(", ")))
+            }
+            // A token asked for once, kept in the keychain.
+            "signin" => {
+                let token = ui::ask_secret("Your token?", "token").ok_or("No token was given.")?;
+                secrets::set("token", &token)?;
+                Ok("Signed in".into())
+            }
+            "whoami" => Ok(match secrets::get("token")? {
+                Some(token) => format!("Signed in, with a token of {} characters", token.len()),
+                None => "Signed out".into(),
+            }),
+            "signout" => {
+                secrets::remove("token")?;
+                Ok("Signed out".into())
+            }
+            // The reading since the last run, by book; the time of the run is remembered.
+            "reading" => {
+                let since = settings::get("read-until").and_then(|t| t.parse::<i64>().ok());
+                let sessions = reading::sessions(None, since)?;
+                let mut lines = Vec::new();
+                for book in reading::books()? {
+                    let own: Vec<&reading::Session> = sessions.iter().filter(|s| s.document == book.document).collect();
+                    if own.is_empty() {
+                        continue;
+                    }
+                    let minutes: u32 = own.iter().map(|s| s.active_secs).sum::<u32>() / 60;
+                    let reached = own.iter().filter_map(|s| s.end_progress).fold(0.0, f64::max);
+                    let days: std::collections::BTreeSet<i64> =
+                        own.iter().map(|s| reading::local_day(s.started, 4 * 3600)).collect();
+                    lines.push(format!(
+                        "{}{}: {minutes} min over {} on {}, to {:.0}%",
+                        book.title,
+                        if book.book.is_some() { "" } else { " (not in the library)" },
+                        if own.len() == 1 { "1 sitting".into() } else { format!("{} sittings", own.len()) },
+                        if days.len() == 1 { "1 day".into() } else { format!("{} days", days.len()) },
+                        reached * 100.0
+                    ));
+                }
+                if let Some(last) = sessions.iter().map(|s| s.ended).max() {
+                    settings::set("read-until", &(last + 1).to_string())?;
+                }
+                Ok(if lines.is_empty() { "Nothing new".into() } else { lines.join("; ") })
             }
             "fail" => Err("This action failed on purpose.".into()),
             "loop" => loop {

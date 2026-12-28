@@ -38,7 +38,8 @@ The interface definitions are in
 package `magnitide:plugin@0.1.0`. A plugin names the API version it was built
 for in its manifest (`api = "0.2"`); the app refuses versions it doesn't
 know with a clear message. The API only grows: 0.2 added `settings`,
-`files`, `library.find`, `library.add-book` and `ui.select` to 0.1, a plugin
+`secrets`, `files`, `reading`, `library.find`, `library.add-book`,
+`ui.select`, `ui.ask-secret` and triggers to 0.1, a plugin
 built for 0.1 runs unchanged, and a plugin that uses any of the additions
 says `api = "0.2"` so an older Magnitide refuses it by name instead of
 failing to load it.
@@ -50,8 +51,17 @@ Imports every world gets:
   in `settings.json` in the plugin's folder, through updates, until the
   plugin is removed or the user clears it in Settings › Plugins. A key is
   up to 128 bytes, a value 64 KiB, everything together 1 MiB. Anyone with
-  the computer can read the file, so keep secrets out of it: derive them
-  each run, or ask.
+  the computer can read the file, so keep secrets out of it.
+- `secrets`: what mustn't sit in a file (a sign-in's token, an API key):
+  `get(key)`, `set(key, value)`, `remove(key)`, kept in the system keychain
+  (the macOS Keychain, Windows Credential Manager, the Secret Service on
+  Linux) under the plugin's own name. A plugin reads only what it put
+  there itself. A value is up to 1024 bytes, and there are at most 32.
+  They survive an update, go when the plugin is removed, and Settings ›
+  Plugins says how many there are, with Delete. Where no keychain is
+  reachable (a headless server, a minimal Linux) every call is an error:
+  ask again each run instead. Keep the least that does the job: a token
+  that can be revoked, not the password that got it.
 - `log.log(level, text)`: lines for the plugin's log, shown in Settings ›
   Plugins. The last 400 lines per plugin are kept.
 - `http.fetch(request) -> result<response, string>`: HTTP through
@@ -123,7 +133,24 @@ optional: leave out what the file doesn't say.
   ("Tagged 12 books"); an error is shown as one. The run is a job in
   Magnitide's job bar, with the plugin's status lines as its progress.
 
-A library action imports three more interfaces:
+An item can also run by itself. The manifest's `[triggers]` table names
+the menu item to run when something happens:
+
+```toml
+[triggers]
+reading-log-changed = "sync"   # the item's id; it must not need a selection
+```
+
+`reading-log-changed` is the one trigger so far: the reading log gained
+reading, because an e-reader was plugged in or sent its statistics over
+Wi-Fi. The item runs a few seconds after the imports settle, as a job like
+a menu click, with no books selected; a run still going is left to finish
+rather than started again. Settings › Plugins says what a plugin runs by
+itself, and turning the plugin off stops it. A triggered run may still ask
+questions, so ask only when there's no going on without an answer (a
+sign-in that expired), not every time.
+
+A library action imports four more interfaces:
 
 - `library`: the open library. `fields()` (the custom fields), `books(ids)`
   (title, authors, series, publisher, published, rating, languages,
@@ -166,10 +193,27 @@ A library action imports three more interfaces:
   wants a real file (a zip reader, a database). Every path is resolved
   first, links included, and refused unless it lands inside a folder the
   user gave. There's nothing to write with.
+- `reading`: the reading log, read-only, with the `reading-log`
+  capability. `books()` gives every book with reading in it (the log is
+  the user's, not a library's, so `book` is the open library's id only
+  when it's one of its books; the title and authors are as the reader had
+  them), with how far the reader last was. `sessions(document, since)`
+  gives the sittings, oldest first, of one book or all, optionally only
+  those that ended at or after a time: what recorded each (`koreader`,
+  `kobalt`, `kobo`), the device, start and end (seconds since 1970, UTC),
+  the time spent on pages, pages read, and progress (0–1) at its start and
+  end where the reader knew the book's length. `utc-offset(at)` is how far
+  the user's clock was ahead of UTC at a moment, for turning a time into a
+  day; the SDK's `reading::local_day(at, day_starts_secs)` does that, with
+  the day starting when you say (four in the morning puts reading past
+  midnight on the day before). A plugin that sends reading somewhere
+  remembers how far it got in `settings` and asks for the sessions since.
 - `ui`: `status(text)` for a line of progress, `progress(done, total)`
   for how far along, and questions: `ask(question, choices)` shows the
   choices as buttons and returns the index taken, or none when dismissed;
   `ask-text(question, placeholder)` asks for a line of text;
+  `ask-secret(question, placeholder)` for one typed into a masked field
+  (a password, a token), which never reaches the plugin's log;
   `select(question, items, multiple)` shows a list to pick rows from and
   returns their indexes. A row has a `title`, a `subtitle` under it, a
   short `note` at its end (a format, a size), whether it starts ticked,
@@ -242,12 +286,13 @@ instance has:
 What a plugin may do is in its manifest and shown in Settings when it's
 added. The capabilities are `network` (`http.fetch`), `write-library`
 (`library.edit`, `set-cover`, `add-format`, `add-book`), `read-files`
-(`library.open-format`) and `user-files` (`files`). A plugin that asks for
-nothing can only compute over its input, read the library's metadata and
-keep its own settings. `user-files` alone opens nothing: each folder is
-the user's to give, in a dialog that names the plugin and its reason, and
-to take back: Settings › Plugins lists the folders a plugin may read,
-each with Remove, and what it remembers, with Forget.
+(`library.open-format`), `user-files` (`files`) and `reading-log`
+(`reading`). A plugin that asks for nothing can only compute over its
+input, read the library's metadata and keep its own settings and secrets.
+`user-files` alone opens nothing: each folder is the user's to give, in a
+dialog that names the plugin and its reason, and to take back: Settings ›
+Plugins lists the folders a plugin may read, each with Remove, and what it
+remembers, with Forget.
 
 ## Packaging: `.mgp`
 
@@ -380,8 +425,12 @@ the sandbox, a format added), an action that brings books in from a folder
 (refused without `user-files`, declined, given, a list picked from, books
 added, the folder and settings remembered and kept through an update,
 paths outside the folder refused however they're written, the folder
-taken back), errors, a panic, a runaway loop that the deadline stops, the
-network gate, bad packages.
+taken back), secrets (asked for in a masked field, kept in a keychain
+under the plugin's name and out of its log and files, unseen by another
+plugin, deleted with the plugin), the reading log (refused without
+`reading-log`, summed up by book and day, only what's new the next time)
+and triggers (checked against the menu at install), errors, a panic, a
+runaway loop that the deadline stops, the network gate, bad packages.
 `MAGNITIDE_PLUGIN_NETWORK=1` adds a test that builds the example plugin and
 asks Open Library through it.
 
@@ -397,4 +446,7 @@ reading/writing out to both (Magnitide's plugins first), the plugin menus
 show Magnitide's actions first and calibre's after, and Settings ›
 Plugins lists Magnitide plugins first, calibre plugins below, each with
 what it handles. The TypeScript side sees `NativePlugin` (`manifest`,
-`slug`, `enabled`, `handles`, `folders`).
+`slug`, `enabled`, `handles`, `folders`, and the names of its `secrets`).
+The app gives the host its keychain (`set_secrets`) and the reading log
+(through `LibraryAccess`), and runs triggered items from the UI when the
+`reading-log-changed` event arrives.

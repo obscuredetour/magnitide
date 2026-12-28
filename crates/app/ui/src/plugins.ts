@@ -21,8 +21,10 @@ import {
   onPluginQuestion,
   onPluginSearch,
   onPluginSelect,
+  onReadingLogChanged,
   type NativeMenuItem,
   type NativePlugin,
+  type NativeTrigger,
   type PluginMenu,
   type PluginMenuItem,
   type PluginMenus,
@@ -84,6 +86,19 @@ export async function runNativeAction(plugin: NativePlugin, item: NativeMenuItem
   } catch (err) {
     running.delete(name);
     job.finish(errorMessage(err), { error: true });
+  }
+}
+
+/**
+ * Run the library actions that asked to be run when this happens (their
+ * manifest's `[triggers]`), each as a job like a menu click, with no books
+ * selected. One still running is left to finish.
+ */
+function runTriggered(trigger: NativeTrigger) {
+  for (const plugin of nativeActions()) {
+    const id = plugin.manifest.triggers[trigger];
+    const item = id === undefined ? undefined : plugin.handles.menu.find((m) => m.id === id);
+    if (item && !running.has(plugin.manifest.name)) void runNativeAction(plugin, item, []);
   }
 }
 
@@ -157,6 +172,13 @@ function summary(r: ApplyReport | null, said: string[]): string {
 /** Listen for plugins finishing, reporting and selecting. Once, at start-up. */
 export function initPlugins(): void {
   void refreshGuiPlugins();
+  // A plugged-in e-reader's reading comes as several imports, an event each:
+  // the actions waiting on the log run once, when they've settled.
+  let settled: number | undefined;
+  void onReadingLogChanged(() => {
+    window.clearTimeout(settled);
+    settled = window.setTimeout(() => runTriggered('reading-log-changed'), 5000);
+  });
   void onPluginDone(async (d) => {
     const run = running.get(d.plugin);
     running.delete(d.plugin);
@@ -213,6 +235,7 @@ export function initPlugins(): void {
       question: q.question,
       choices: q.choices,
       placeholder: q.placeholder,
+      secret: q.secret,
       items: q.items,
       multiple: q.multiple,
     });
