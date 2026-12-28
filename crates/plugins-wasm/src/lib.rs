@@ -24,6 +24,7 @@ use magnitide_catalog::{Book, BookId, CustomValue};
 use magnitide_core::custom::{CustomField, FieldKind, FieldValue};
 use magnitide_core::edit::BookEdit;
 use magnitide_core::hooks::{ImportHooks, ImportOutcome, MetadataPlugins, Precedence};
+pub use magnitide_core::import::BookAdded;
 use magnitide_core::metadata::{Author, BookMetadata};
 use magnitide_sources::{Lookup, SourceRecord};
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,7 @@ mod import_hook_bindings {
         with: {
             "magnitide:plugin/log": crate::bindings::magnitide::plugin::log,
             "magnitide:plugin/http": crate::bindings::magnitide::plugin::http,
+            "magnitide:plugin/settings": crate::bindings::magnitide::plugin::settings,
         },
     });
 }
@@ -58,6 +60,7 @@ mod file_metadata_bindings {
             "magnitide:plugin/types": crate::bindings::magnitide::plugin::types,
             "magnitide:plugin/log": crate::bindings::magnitide::plugin::log,
             "magnitide:plugin/http": crate::bindings::magnitide::plugin::http,
+            "magnitide:plugin/settings": crate::bindings::magnitide::plugin::settings,
         },
     });
 }
@@ -70,21 +73,24 @@ mod library_action_bindings {
             "magnitide:plugin/types": crate::bindings::magnitide::plugin::types,
             "magnitide:plugin/log": crate::bindings::magnitide::plugin::log,
             "magnitide:plugin/http": crate::bindings::magnitide::plugin::http,
+            "magnitide:plugin/settings": crate::bindings::magnitide::plugin::settings,
         },
     });
 }
 
 use bindings::MetadataSourcePlugin;
-use bindings::magnitide::plugin::{http, log, types};
+use bindings::magnitide::plugin::{http, log, settings, types};
 use file_metadata_bindings::FileMetadataPlugin;
 use file_metadata_bindings::exports::magnitide::plugin::file_metadata as wit_file_metadata;
 use import_hook_bindings::ImportHookPlugin;
 use import_hook_bindings::exports::magnitide::plugin::import_hook as wit_import_hook;
 use library_action_bindings::LibraryActionPlugin;
-use library_action_bindings::magnitide::plugin::{library, ui};
+use library_action_bindings::magnitide::plugin::{files, library, ui};
 
 /// The API version this host provides; a plugin's manifest names the one it targets.
-pub const API_VERSION: &str = "0.1";
+pub const API_VERSION: &str = "0.2";
+/// The versions a plugin may have been built for: the API only grew between them.
+const API_VERSIONS: &[&str] = &["0.1", "0.2"];
 
 /// Memory a plugin may use per call.
 const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
@@ -98,6 +104,14 @@ const EPOCH_TICK: Duration = Duration::from_millis(100);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_BODY_LIMIT: u64 = 20 * 1024 * 1024;
 const LOG_LINES: usize = 400;
+/// What a plugin may keep in its settings: a key, a value, all of them.
+const SETTINGS_KEY_LIMIT: usize = 128;
+const SETTINGS_VALUE_LIMIT: usize = 64 * 1024;
+const SETTINGS_LIMIT: usize = 1024 * 1024;
+/// The most `files.read` gives in one call.
+const READ_LIMIT: u64 = 16 * 1024 * 1024;
+/// The most rows `ui.select` shows.
+const SELECT_LIMIT: usize = 5000;
 
 /// What a plugin may do, declared in its manifest and granted at install.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +124,20 @@ pub enum Capability {
     WriteLibrary,
     /// Reading book files (library actions).
     ReadFiles,
+    /// Reading folders on the computer that the user chooses (library actions).
+    UserFiles,
+}
+
+impl Capability {
+    /// As a manifest writes it.
+    fn name(self) -> &'static str {
+        match self {
+            Capability::Network => "network",
+            Capability::WriteLibrary => "write-library",
+            Capability::ReadFiles => "read-files",
+            Capability::UserFiles => "user-files",
+        }
+    }
 }
 
 /// What kind of plugin, by the world it implements.
@@ -138,7 +166,7 @@ pub struct Manifest {
     pub author: String,
     #[serde(default)]
     pub description: String,
-    /// The `magnitide:plugin` API version the component was built for ("0.1").
+    /// The `magnitide:plugin` API version the component was built for ("0.2").
     pub api: String,
     pub kind: Kind,
     #[serde(default)]
@@ -164,6 +192,25 @@ pub struct Installed {
     /// What the component said it handles when it was installed.
     #[serde(default)]
     pub handles: Handles,
+    /// Folders on the computer the user gave it to read (`files.pick-folder`).
+    #[serde(default)]
+    pub folders: Vec<String>,
+}
+
+/// A row of a list a library action asks the user to pick from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, rename = "NativeSelectItem"))]
+#[serde(rename_all = "camelCase")]
+pub struct SelectItem {
+    pub title: String,
+    /// A second line; empty for none.
+    pub subtitle: String,
+    /// A short note at the row's end; empty for none.
+    pub note: String,
+    /// Ticked to begin with.
+    pub selected: bool,
+    /// Why the row can't be picked; None when it can.
+    pub disabled: Option<String>,
 }
 
 /// What an import-hook or file-metadata plugin handles, asked of the
@@ -215,7 +262,8 @@ struct Registry {
 pub struct WasmPlugins {
     dir: PathBuf,
     engine: Engine,
-    list: Mutex<()>,
+    /// Held to read or write the registry and the plugins' settings files.
+    list: Arc<Mutex<()>>,
     /// Compiled components by slug and the component file's modification time.
     compiled: Mutex<BTreeMap<String, (std::time::SystemTime, Component)>>,
     /// Each plugin's recent log lines, by name.
@@ -270,6 +318,55 @@ impl Drop for Sandbox {
     }
 }
 
+/// An installed plugin's own things on disk, for the calls that keep
+/// something: its settings, and the folders it was given.
+#[derive(Clone)]
+struct Home {
+    /// The plugins folder.
+    dir: PathBuf,
+    slug: String,
+    lock: Arc<Mutex<()>>,
+}
+
+impl Home {
+    fn settings_path(&self) -> PathBuf {
+        self.dir.join(&self.slug).join(SETTINGS_FILE)
+    }
+
+    fn settings(&self) -> BTreeMap<String, String> {
+        std::fs::read(self.settings_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn write_settings(&self, settings: &BTreeMap<String, String>) -> Result<(), String> {
+        let path = self.settings_path();
+        if settings.is_empty() {
+            return match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+                _ => Ok(()),
+            };
+        }
+        let tmp = path.with_file_name(format!(".{SETTINGS_FILE}.tmp"));
+        std::fs::write(&tmp, serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?)
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .map_err(|e| format!("couldn't save the plugin's settings: {e}"))
+    }
+}
+
+/// A plugin's settings, in its folder. An update keeps the file.
+const SETTINGS_FILE: &str = "settings.json";
+
+fn read_registry(dir: &Path) -> Registry {
+    std::fs::read(dir.join("plugins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn write_registry(dir: &Path, reg: &Registry) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join(".plugins.json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(reg).map_err(|e| e.to_string())?)
+        .and_then(|()| std::fs::rename(&tmp, dir.join("plugins.json")))
+        .map_err(|e| e.to_string())
+}
+
 /// What a plugin sees of the host during one call.
 struct State {
     wasi: WasiCtx,
@@ -277,6 +374,12 @@ struct State {
     limits: StoreLimits,
     plugin: String,
     capabilities: Vec<Capability>,
+    /// None while the plugin is being installed: nothing is kept then.
+    home: Option<Home>,
+    /// The folders the user gave it, as they resolve.
+    folders: Vec<PathBuf>,
+    /// Files put in the sandbox by `files.open`, for their folders' names.
+    opened: u32,
     log: Vec<String>,
     /// The call's scratch folder, when it has one.
     sandbox: Option<PathBuf>,
@@ -390,7 +493,7 @@ impl WasmPlugins {
         Ok(Self {
             dir,
             engine,
-            list: Mutex::new(()),
+            list: Arc::new(Mutex::new(())),
             compiled: Mutex::new(BTreeMap::new()),
             logs: Mutex::new(BTreeMap::new()),
             errors: Mutex::new(BTreeMap::new()),
@@ -404,20 +507,47 @@ impl WasmPlugins {
         self.call_timeout = timeout;
     }
 
-    fn registry_path(&self) -> PathBuf {
-        self.dir.join("plugins.json")
-    }
-
     fn read_registry(&self) -> Registry {
-        std::fs::read(self.registry_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        read_registry(&self.dir)
     }
 
     fn write_registry(&self, reg: &Registry) -> Result<(), String> {
-        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        let tmp = self.dir.join(".plugins.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(reg).map_err(|e| e.to_string())?)
-            .and_then(|()| std::fs::rename(&tmp, self.registry_path()))
-            .map_err(|e| e.to_string())
+        write_registry(&self.dir, reg)
+    }
+
+    fn home(&self, plugin: &Installed) -> Home {
+        Home { dir: self.dir.clone(), slug: plugin.slug.clone(), lock: self.list.clone() }
+    }
+
+    fn installed(&self, name: &str) -> Result<Installed, String> {
+        self.list().into_iter().find(|p| p.manifest.name == name).ok_or_else(|| format!("{name} isn't installed."))
+    }
+
+    /// Take back a folder the user gave a plugin (`files.pick-folder`).
+    pub fn revoke_folder(&self, name: &str, folder: &str) -> Result<(), String> {
+        let _guard = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = self.read_registry();
+        let p = reg
+            .plugins
+            .iter_mut()
+            .find(|p| p.manifest.name == name)
+            .ok_or_else(|| format!("{name} isn't installed."))?;
+        p.folders.retain(|f| f != folder);
+        self.write_registry(&reg)
+    }
+
+    /// The keys a plugin has kept settings under.
+    pub fn settings_keys(&self, name: &str) -> Result<Vec<String>, String> {
+        let home = self.home(&self.installed(name)?);
+        let _guard = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(home.settings().into_keys().collect())
+    }
+
+    /// Forget everything a plugin kept in its settings.
+    pub fn clear_settings(&self, name: &str) -> Result<(), String> {
+        let home = self.home(&self.installed(name)?);
+        let _guard = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        home.write_settings(&BTreeMap::new())
     }
 
     /// The installed plugins.
@@ -492,7 +622,11 @@ impl WasmPlugins {
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
             let Some(name) = entry.enclosed_name() else { continue };
-            if entry.is_dir() || name == Path::new("manifest.toml") || name == Path::new(&manifest.component) {
+            if entry.is_dir()
+                || name == Path::new("manifest.toml")
+                || name == Path::new(&manifest.component)
+                || name == Path::new(SETTINGS_FILE)
+            {
                 continue;
             }
             let dest = tmp.join(&name);
@@ -502,15 +636,25 @@ impl WasmPlugins {
             let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
             std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
         }
+        // An update keeps what the plugin remembered.
+        if previous.is_some() && folder.join(SETTINGS_FILE).is_file() {
+            std::fs::copy(folder.join(SETTINGS_FILE), tmp.join(SETTINGS_FILE)).map_err(|e| e.to_string())?;
+        }
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::rename(&tmp, &folder).map_err(|e| e.to_string())?;
         self.compiled.lock().unwrap_or_else(|e| e.into_inner()).remove(&slug);
+        // And the folders it was given, while it still asks to read folders.
+        let folders = match previous {
+            Some(i) if manifest.capabilities.contains(&Capability::UserFiles) => reg.plugins[i].folders.clone(),
+            _ => Vec::new(),
+        };
         let installed = Installed {
             manifest,
             slug,
             // An update keeps the user's choice.
             enabled: previous.is_none_or(|i| reg.plugins[i].enabled),
             handles,
+            folders,
         };
         match previous {
             Some(i) => reg.plugins[i] = installed.clone(),
@@ -676,10 +820,20 @@ impl WasmPlugins {
     fn store(
         &self,
         name: &str,
-        capabilities: &[Capability],
         sandbox: Option<&Sandbox>,
         library: Option<Arc<dyn LibraryAccess>>,
     ) -> Result<Store<State>, String> {
+        // What the installed plugin was granted; nothing while it's being
+        // installed (the install-time calls get no capability and keep nothing).
+        let installed = self.read_registry().plugins.into_iter().find(|p| p.manifest.name == name);
+        let capabilities = installed.as_ref().map(|p| p.manifest.capabilities.clone()).unwrap_or_default();
+        let folders = match &installed {
+            // As they resolve now; one that's gone grants nothing.
+            Some(p) if capabilities.contains(&Capability::UserFiles) => {
+                p.folders.iter().filter_map(|f| std::fs::canonicalize(f).ok()).collect()
+            }
+            _ => Vec::new(),
+        };
         let mut wasi = WasiCtxBuilder::new();
         if let Some(s) = sandbox {
             std::fs::create_dir_all(s.input())
@@ -693,7 +847,10 @@ impl WasmPlugins {
             table: ResourceTable::new(),
             limits: StoreLimitsBuilder::new().memory_size(MEMORY_LIMIT).build(),
             plugin: name.to_owned(),
-            capabilities: capabilities.to_vec(),
+            capabilities,
+            home: installed.as_ref().map(|p| self.home(p)),
+            folders,
+            opened: 0,
             log: Vec::new(),
             sandbox: sandbox.map(|s| s.dir.clone()),
             library,
@@ -730,7 +887,7 @@ impl WasmPlugins {
         let mut linker = self.linker()?;
         MetadataSourcePlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s: &mut State| s)
             .map_err(|e| e.to_string())?;
-        let mut store = self.store(name, &self.capabilities_of(name), None, None)?;
+        let mut store = self.store(name, None, None)?;
         let instance = MetadataSourcePlugin::instantiate(&mut store, component, &linker)
             .map_err(|e| format!("{name} doesn't implement the metadata-source API: {}", first_line(&e.to_string())))?;
         deadline(&mut store, timeout);
@@ -746,7 +903,7 @@ impl WasmPlugins {
     ) -> Result<(Store<State>, ImportHookPlugin), String> {
         let mut linker = self.linker()?;
         ImportHookPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s: &mut State| s).map_err(|e| e.to_string())?;
-        let mut store = self.store(name, &self.capabilities_of(name), sandbox, None)?;
+        let mut store = self.store(name, sandbox, None)?;
         let instance = ImportHookPlugin::instantiate(&mut store, component, &linker)
             .map_err(|e| format!("{name} doesn't implement the import-hook API: {}", first_line(&e.to_string())))?;
         deadline(&mut store, timeout);
@@ -763,22 +920,11 @@ impl WasmPlugins {
         let mut linker = self.linker()?;
         FileMetadataPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s: &mut State| s)
             .map_err(|e| e.to_string())?;
-        let mut store = self.store(name, &self.capabilities_of(name), sandbox, None)?;
+        let mut store = self.store(name, sandbox, None)?;
         let instance = FileMetadataPlugin::instantiate(&mut store, component, &linker)
             .map_err(|e| format!("{name} doesn't implement the file-metadata API: {}", first_line(&e.to_string())))?;
         deadline(&mut store, timeout);
         Ok((store, instance))
-    }
-
-    /// The capabilities an installed plugin was granted; none while it's
-    /// being installed (the install-time calls get no capability).
-    fn capabilities_of(&self, name: &str) -> Vec<Capability> {
-        self.read_registry()
-            .plugins
-            .into_iter()
-            .find(|p| p.manifest.name == name)
-            .map(|p| p.manifest.capabilities)
-            .unwrap_or_default()
     }
 
     /// A scratch folder for one call, under `<dir>/tmp`.
@@ -1030,6 +1176,25 @@ pub trait LibraryAccess: Send + Sync {
     fn ask_text(&self, _question: &str, _placeholder: &str) -> Option<String> {
         None
     }
+    /// A list to pick from: the indexes picked, or None when dismissed.
+    fn select(&self, _question: &str, _items: &[SelectItem], _multiple: bool) -> Option<Vec<u32>> {
+        None
+    }
+    /// Ask the user for a folder the plugin may read, saying why: the
+    /// folder, or None when they declined (or nobody can be asked).
+    fn pick_folder(&self, _reason: &str) -> Option<PathBuf> {
+        None
+    }
+    /// The book adding files would join: this title and first author.
+    fn find_book(&self, _title: &str, _author: Option<&str>) -> Option<BookId> {
+        None
+    }
+    /// Add one book from `files` (its formats), as adding files does, with
+    /// what `meta` sets over what the files say; `join` as in
+    /// `core::import::add_book_files`.
+    fn add_book(&self, _files: &[PathBuf], _meta: Option<&BookMetadata>, _join: bool) -> Result<BookAdded, String> {
+        Err("books can't be added here".into())
+    }
 }
 
 /// What a library action did.
@@ -1123,6 +1288,208 @@ impl library::Host for State {
         self.touch(id as BookId);
         Ok(())
     }
+
+    fn find(&mut self, title: String, author: Option<String>) -> Option<u64> {
+        let lib = self.library.as_ref()?;
+        lib.find_book(&title, author.as_deref()).map(|id| id as u64)
+    }
+
+    fn add_book(
+        &mut self,
+        files: Vec<String>,
+        meta: Option<types::BookMetadata>,
+        if_exists: library::IfExists,
+    ) -> Result<library::AddedBook, String> {
+        self.need(Capability::WriteLibrary, "edit the library")?;
+        let lib = self.library.clone().ok_or("no library is open")?;
+        let sandbox = self.sandbox.clone().ok_or("no sandbox for this call")?;
+        let mut paths = Vec::new();
+        for file in &files {
+            let made = out_path(&sandbox, file).ok_or_else(|| format!("{file} isn't under /out/"))?;
+            if !made.is_file() {
+                return Err(format!("{file} wasn't written"));
+            }
+            paths.push(made);
+        }
+        let meta = meta.map(from_wit_metadata);
+        // Storing a book runs the import hooks and reads the file: Magnitide's time, not the plugin's.
+        let started = std::time::Instant::now();
+        let added = lib.add_book(&paths, meta.as_ref(), if_exists == library::IfExists::Join);
+        self.waited(started);
+        let added = added?;
+        let (id, outcome) = match added {
+            BookAdded::New(id) => (id, library::AddOutcome::Added),
+            BookAdded::Joined(id) => (id, library::AddOutcome::Joined),
+            BookAdded::AlreadyThere(id) => (id, library::AddOutcome::AlreadyThere),
+        };
+        if outcome != library::AddOutcome::AlreadyThere {
+            self.touch(id);
+        }
+        self.log.push(format!("[{}] add-book: {} → book {id}, {outcome:?}", self.plugin, files.join(", ")));
+        Ok(library::AddedBook { id: id as u64, outcome })
+    }
+}
+
+impl settings::Host for State {
+    fn get(&mut self, key: String) -> Option<String> {
+        let home = self.home.as_ref()?;
+        let _guard = home.lock.lock().unwrap_or_else(|e| e.into_inner());
+        home.settings().remove(&key)
+    }
+
+    fn set(&mut self, key: String, value: String) -> Result<(), String> {
+        let home = self.home.as_ref().ok_or("settings aren't kept while a plugin is being installed")?;
+        if key.is_empty() || key.len() > SETTINGS_KEY_LIMIT {
+            return Err(format!("a settings key is 1 to {SETTINGS_KEY_LIMIT} bytes"));
+        }
+        if value.len() > SETTINGS_VALUE_LIMIT {
+            return Err(format!("the value for {key} is over {} KiB", SETTINGS_VALUE_LIMIT / 1024));
+        }
+        let _guard = home.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = home.settings();
+        all.insert(key, value);
+        if all.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > SETTINGS_LIMIT {
+            return Err(format!("the plugin's settings would be over {} MiB", SETTINGS_LIMIT / 1024 / 1024));
+        }
+        home.write_settings(&all)
+    }
+
+    fn remove(&mut self, key: String) {
+        let Some(home) = self.home.as_ref() else { return };
+        let _guard = home.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = home.settings();
+        if all.remove(&key).is_some()
+            && let Err(e) = home.write_settings(&all)
+        {
+            self.log.push(format!("[{}] warn: {e}", self.plugin));
+        }
+    }
+
+    fn keys(&mut self) -> Vec<String> {
+        let Some(home) = self.home.as_ref() else { return Vec::new() };
+        let _guard = home.lock.lock().unwrap_or_else(|e| e.into_inner());
+        home.settings().into_keys().collect()
+    }
+}
+
+impl files::Host for State {
+    fn pick_folder(&mut self, reason: String) -> Option<String> {
+        if let Err(e) = self.need(Capability::UserFiles, "read a folder on this computer") {
+            self.log.push(format!("[{}] warn: {e}", self.plugin));
+            return None;
+        }
+        let lib = self.library.clone()?;
+        let home = self.home.clone()?;
+        let started = std::time::Instant::now();
+        let picked = lib.pick_folder(reason.trim());
+        self.waited(started);
+        // As it resolves, so a link can't later point the grant elsewhere.
+        let folder = picked.and_then(|p| std::fs::canonicalize(p).ok()).filter(|p| p.is_dir());
+        let Some(folder) = folder else {
+            self.log.push(format!("[{}] pick-folder: {reason} → declined", self.plugin));
+            return None;
+        };
+        let shown = shown(&folder);
+        {
+            let _guard = home.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut reg = read_registry(&home.dir);
+            if let Some(p) = reg.plugins.iter_mut().find(|p| p.slug == home.slug)
+                && !p.folders.contains(&shown)
+            {
+                p.folders.push(shown.clone());
+                if let Err(e) = write_registry(&home.dir, &reg) {
+                    self.log.push(format!("[{}] warn: the folder couldn't be remembered: {e}", self.plugin));
+                }
+            }
+        }
+        if !self.folders.contains(&folder) {
+            self.folders.push(folder);
+        }
+        self.log.push(format!("[{}] pick-folder: {reason} → {shown}", self.plugin));
+        Some(shown)
+    }
+
+    fn folders(&mut self) -> Vec<String> {
+        self.folders.iter().map(|f| shown(f)).collect()
+    }
+
+    fn list_folder(&mut self, path: String) -> Result<Vec<files::Entry>, String> {
+        let folder = self.granted(&path)?;
+        let mut entries: Vec<files::Entry> = std::fs::read_dir(&folder)
+            .map_err(|e| format!("{path}: {e}"))?
+            .flatten()
+            .filter_map(|e| {
+                // What a link leads to; one that leads nowhere is left out.
+                let meta = std::fs::metadata(e.path()).ok()?;
+                Some(files::Entry {
+                    name: e.file_name().to_string_lossy().into_owned(),
+                    is_folder: meta.is_dir(),
+                    size: if meta.is_dir() { 0 } else { meta.len() },
+                    modified: meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs()),
+                })
+            })
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
+    fn read(&mut self, path: String, offset: u64, length: u64) -> Result<Vec<u8>, String> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let file = self.granted(&path)?;
+        let mut f = std::fs::File::open(&file).map_err(|e| format!("{path}: {e}"))?;
+        f.seek(SeekFrom::Start(offset)).map_err(|e| format!("{path}: {e}"))?;
+        let mut bytes = Vec::new();
+        f.take(length.min(READ_LIMIT)).read_to_end(&mut bytes).map_err(|e| format!("{path}: {e}"))?;
+        Ok(bytes)
+    }
+
+    fn open(&mut self, path: String) -> Result<String, String> {
+        let file = self.granted(&path)?;
+        if !file.is_file() {
+            return Err(format!("{path} isn't a file"));
+        }
+        let sandbox = self.sandbox.clone().ok_or("no sandbox for this call")?;
+        // Each under its own folder: two files may share a name.
+        self.opened += 1;
+        let sub = format!("files/{}", self.opened);
+        let dir = sandbox.join("in").join(&sub);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let name = file_name(&file);
+        // A copy, not a link: a link would hand the plugin's later reads a
+        // file the user has since changed, and a database is read with its
+        // siblings (opened one by one) as they were.
+        std::fs::copy(&file, dir.join(&name)).map_err(|e| format!("couldn't give the plugin {path}: {e}"))?;
+        Ok(format!("/in/{sub}/{name}"))
+    }
+}
+
+/// A resolved path as a plugin and Settings see it: Windows' `\\?\C:\…`
+/// form without its prefix, so it reads as a path and joins with either slash.
+fn shown(path: &Path) -> String {
+    let text = path.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        _ => text,
+    }
+}
+
+impl State {
+    /// The path on this computer `path` resolves to, when the plugin may
+    /// read it: a folder the user gave it, or something inside one.
+    fn granted(&self, path: &str) -> Result<PathBuf, String> {
+        self.need(Capability::UserFiles, "read a folder on this computer")?;
+        let resolved = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+        if self.folders.iter().any(|f| resolved.starts_with(f)) {
+            Ok(resolved)
+        } else {
+            Err(format!("{path} isn't in a folder {} was given (files.pick-folder asks for one)", self.plugin))
+        }
+    }
 }
 
 impl ui::Host for State {
@@ -1171,6 +1538,51 @@ impl ui::Host for State {
         ));
         answer
     }
+
+    fn select(&mut self, question: String, items: Vec<ui::SelectItem>, multiple: bool) -> Option<Vec<u32>> {
+        let lib = self.library.clone()?;
+        if question.trim().is_empty() || items.is_empty() {
+            return None;
+        }
+        if items.len() > SELECT_LIMIT {
+            self.log.push(format!(
+                "[{}] warn: select: {} rows is over the {SELECT_LIMIT} a list may have",
+                self.plugin,
+                items.len()
+            ));
+            return None;
+        }
+        let items: Vec<SelectItem> = items
+            .into_iter()
+            .map(|i| SelectItem {
+                title: i.title,
+                subtitle: i.subtitle,
+                note: i.note,
+                // A row that can't be picked isn't ticked either.
+                selected: i.selected && i.disabled_reason.is_none(),
+                disabled: i.disabled_reason,
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let answer = lib.select(&question, &items, multiple);
+        self.waited(started);
+        // Only rows that are there and can be picked, in list order, once each.
+        let answer = answer.map(|mut picked| {
+            picked.retain(|&i| items.get(i as usize).is_some_and(|item| item.disabled.is_none()));
+            picked.sort_unstable();
+            picked.dedup();
+            if !multiple {
+                picked.truncate(1);
+            }
+            picked
+        });
+        self.log.push(format!(
+            "[{}] select: {question} → {}",
+            self.plugin,
+            answer.as_ref().map_or("dismissed".to_owned(), |p| format!("{} of {}", p.len(), items.len()))
+        ));
+        answer
+    }
 }
 
 impl State {
@@ -1185,14 +1597,10 @@ impl State {
         if self.capabilities.contains(&capability) {
             Ok(())
         } else {
-            let name = match capability {
-                Capability::Network => "network",
-                Capability::WriteLibrary => "write-library",
-                Capability::ReadFiles => "read-files",
-            };
             Err(format!(
-                "{} asked to {to}, which its manifest doesn't declare (capabilities = [\"{name}\"])",
-                self.plugin
+                "{} asked to {to}, which its manifest doesn't declare (capabilities = [\"{}\"])",
+                self.plugin,
+                capability.name()
             ))
         }
     }
@@ -1361,7 +1769,7 @@ impl WasmPlugins {
         let mut linker = self.linker()?;
         LibraryActionPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s: &mut State| s)
             .map_err(|e| e.to_string())?;
-        let mut store = self.store(name, &self.capabilities_of(name), sandbox, library)?;
+        let mut store = self.store(name, sandbox, library)?;
         let instance = LibraryActionPlugin::instantiate(&mut store, component, &linker)
             .map_err(|e| format!("{name} doesn't implement the library-action API: {}", first_line(&e.to_string())))?;
         deadline(&mut store, timeout);
@@ -1383,7 +1791,7 @@ fn validate(m: &Manifest) -> Result<(), String> {
     if m.name.trim().is_empty() {
         return Err("The plugin's manifest has no name.".into());
     }
-    if m.api != API_VERSION {
+    if !API_VERSIONS.contains(&m.api.as_str()) {
         return Err(format!(
             "{} was built for plugin API {}, and this Magnitide provides {API_VERSION}.",
             m.name, m.api

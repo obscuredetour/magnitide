@@ -213,11 +213,16 @@ export function initPlugins(): void {
       question: q.question,
       choices: q.choices,
       placeholder: q.placeholder,
+      items: q.items,
+      multiple: q.multiple,
     });
     run?.job.progress(`${q.plugin}…`);
     const choice = answer && 'choice' in answer ? answer.choice : null;
     const text = answer && 'text' in answer ? answer.text : null;
-    await api.answerNativeQuestion(q.token, choice, text).catch((err) => toast(errorMessage(err), { error: true }));
+    const picked = answer && 'picked' in answer ? answer.picked : null;
+    await api
+      .answerNativeQuestion(q.token, choice, text, picked)
+      .catch((err) => toast(errorMessage(err), { error: true }));
   });
   void onPluginSearch((text) => search(text));
   void onPluginOpenBook((b) => void openBook(b.id, b.format));

@@ -1,11 +1,13 @@
 # What Magnitide reads when the plugin is added. `kind` must match the world
 # the component implements (src/lib.rs); `capabilities` lists what it may do:
-# "network" (http), "write-library" and "read-files" (library actions).
+# "network" (http); for library actions, "write-library" (edit and add books),
+# "read-files" (the library's book files) and "user-files" (folders on the
+# computer that the user chooses).
 name = "My Plugin"
 version = "0.1.0"
 author = ""
 description = "What it does, in a line"
-api = "0.1"
+api = "0.2"
 kind = "metadata-source"
 capabilities = ["network"]
 component = "plugin.wasm"

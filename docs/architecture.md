@@ -348,16 +348,66 @@ and reads from it.
   catalogue), which the library already matches. So there's no new write
   path into the library, and "newer wins" keeps the client, e-readers and the
   app on the server from fighting.
-- **Read-only**, like a calibre library: editing, adding books, merging,
-  conversion, write-back and shelves are unavailable. Changing the library
-  from another computer belongs to server mode (accounts, write endpoints,
-  two people changing one book).
+- **Read-only** at first, like a calibre library: editing, adding books,
+  merging, conversion, write-back and shelves are unavailable. Changing the
+  library from a client comes in the steps below.
+- **The reading log** is kept in each computer's app data, not in the
+  library, so a client's Reading page would be empty. The server serves its
+  log (KOReader's statistics over Wi-Fi already land there), and the client
+  shows that one.
 - **Password**: the server's. Plain HTTP on a home network; away from home
   it needs a VPN such as Tailscale, or with server mode, TLS from a reverse
   proxy.
 - Later: sending to an e-reader plugged into the client (download from the
   server, then the usual transfer), and opened comics cached for reading
   offline.
+
+In steps, each useful alone:
+
+1. Read-only, against the desktop app's own server: the catalogue, covers,
+   books downloaded and cached, progress sent back. No plugin runs.
+2. Adding a book from the client: one upload endpoint, and the server
+   imports the file as if it were dropped there, with its own plugins.
+3. Edits from the client: write endpoints and accounts (two people changing
+   one book). calibre plugins with windows come with this step.
+4. The headless server (above), which the same client connects to.
+
+### Where plugins run
+
+A plugin runs beside what it touches, and the server stays the library's
+only writer. A client never runs a plugin against the library itself.
+
+| Plugin                                                             | Runs on                         | Why                                                                                                       |
+| ------------------------------------------------------------------ | ------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Metadata sources, metadata readers and writers, library actions    | The server                      | They read and change the library                                                                          |
+| Import hooks (a file in, a file out)                               | The server, on upload           | The client sends the file as it is; the server imports it                                                 |
+| Ones needing something local (an e-reader, another app's books)    | The computer that has it        | What they produce is a file, uploaded like any other import                                               |
+| calibre plugins with their own windows                             | A client with the app           | They need a screen, which a headless server lacks                                                         |
+
+calibre plugins with windows can run on a client because they never touch
+the real library: they run on a calibre-format shadow of the open library,
+and what they change is applied back through Magnitide's edit path. For a
+remote library the client builds the shadow from the catalogue, the plugin
+runs there in Estuary or an installed calibre with its dialogs on that
+screen, and the edit path ends at the server's write endpoints. This holds
+for any server, the headless one in a container included, on the same
+computer or another. The one place such a plugin can't run is the headless
+server itself.
+
+- A plugin that opens the book's file (`format_abspath`) has it downloaded
+  first, and uploaded again if the plugin changed it: slow the first time
+  for a run over many books. How far the shadow library assumes local files
+  hasn't been looked at, and is where the work is expected.
+- A plugin writing to a path it built itself breaks here as it does
+  locally ([calibre-plugins.md](calibre-plugins.md)).
+- Plugins and their settings are installed on each client, not shared from
+  the server.
+- On one computer, the app and a container must not both be given the
+  library folder: that is two writers, which the library lock refuses, and
+  a container's mount on macOS is a shared filesystem SQLite isn't safe on.
+  The app connects through the server there too.
+- On the headless server, Magnitide's own plugins run the same, with
+  questions mid-run (`ui.ask`) answered by a per-library policy.
 
 ## Extensibility
 
@@ -479,3 +529,4 @@ and reads from it.
 | 2026-12-11 | The library server keeps running with the window closed inside the desktop app (a setting, off by default: the window hides, a tray icon stays, the Dock icon goes on macOS), and the app can start at login straight to the tray, rather than a headless Docker server on the same machine: Docker on macOS runs in a Linux VM, and SQLite's WAL isn't safe across that bind mount while the app writes the same library; importing (a calibre plugin reading the Kobo desktop app's books) stays in the app anyway. The headless server remains planned for Linux and NAS. Every quit goes through `ExitRequested`, macOS's ⌘Q included (a Quit item of our own), and a window is never hidden without a tray to bring it back. |
 | 2026-12-11 | macOS releases build on the macOS 26 runners, for Xcode 26's SDK: macOS 26 draws an app built against an older SDK in its old style, the traffic lights out of line with the toolbar (a build step fails on an older SDK). macOS 15 and earlier draw the classic style whatever the SDK, and the two need different offsets, so the main window is made in Rust (`window.rs`, `"create": false` in tauri.conf.json) with the offset picked from macOS's version at startup; Tauri places the traffic lights only when a window is made. `MAGNITIDE_TRAFFIC_LIGHTS=x,y` overrides it, for lining them up. |
 | 2026-12-11 | A second computer reads the library through the library server, as a client (planned): Magnitide connects to the server instead of opening a library folder, browses the whole catalogue from a read-only endpoint, streams comic pages, and sends reading progress through the server's KOReader progress sync, under the library file's fingerprint. Opening the library over a file share isn't an option (the lock refuses a second writer, and SQLite isn't safe on network filesystems), and the progress-sync endpoint, matched by fingerprint with "newer wins", is already the one safe way into the library from outside, so client mode needs no new write path. Changing the library stays on the computer that holds it until server mode adds accounts and write endpoints. |
+| 2026-12-27 | Where plugins run with a server and clients (planned): beside what they touch, the server staying the library's only writer. Plugins that read or change the library, and import hooks, run on the server (a client uploads the file as it is); ones needing something local to a client produce a file there, which is uploaded. calibre plugins with windows run on a client with the app, against any server: they already work on a shadow of the library with changes applied through Magnitide's edit path, which for a remote library ends at the server's write endpoints, so a headless server needs no display. They arrive with edits from a client, not with read-only client mode. Sharing the library folder between a container and the app on one computer was ruled out (two writers). |

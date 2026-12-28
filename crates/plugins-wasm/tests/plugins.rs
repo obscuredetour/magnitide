@@ -38,7 +38,7 @@ fn mgp_of(dir: &Path, fixture: &str, kind: &str, name: &str, capabilities: &str)
     zip.start_file("manifest.toml", opts).unwrap();
     write!(
         zip,
-        "name = \"{name}\"\nversion = \"1.2.3\"\nauthor = \"Magnitide\"\ndescription = \"Answers from memory\"\napi = \"0.1\"\nkind = \"{kind}\"\ncapabilities = {capabilities}\ncomponent = \"plugin.wasm\"\n"
+        "name = \"{name}\"\nversion = \"1.2.3\"\nauthor = \"Magnitide\"\ndescription = \"Answers from memory\"\napi = \"0.2\"\nkind = \"{kind}\"\ncapabilities = {capabilities}\ncomponent = \"plugin.wasm\"\n"
     )
     .unwrap();
     zip.start_file("plugin.wasm", opts).unwrap();
@@ -340,6 +340,10 @@ fn the_goodreads_plugin_finds_a_book() {
     assert_eq!(records[0].identifiers.get("isbn").map(String::as_str), Some("9780593135204"));
 }
 
+/// A book added through the fake library: its files' names and text, the
+/// title given, whether to join.
+type AddedBook = (Vec<String>, Option<String>, bool);
+
 /// A library of three books in memory, as a library action sees it.
 struct FakeLibrary {
     books: std::sync::Mutex<Vec<magnitide_catalog::Book>>,
@@ -351,6 +355,15 @@ struct FakeLibrary {
     answers: std::sync::Mutex<std::collections::VecDeque<Option<u32>>>,
     /// How long each answer takes.
     answer_delay: Duration,
+    /// The folder the user picks when asked for one, and why they were asked.
+    folder: std::sync::Mutex<Option<PathBuf>>,
+    folder_reasons: std::sync::Mutex<Vec<String>>,
+    /// The lists shown to pick from (each row as "title|subtitle|note|ticked|disabled"),
+    /// and the rows the user picks from each, in order.
+    lists: std::sync::Mutex<Vec<Vec<String>>>,
+    picks: std::sync::Mutex<std::collections::VecDeque<Option<Vec<u32>>>>,
+    /// Books added: the files' names and text, the title given, whether to join.
+    added: std::sync::Mutex<Vec<AddedBook>>,
 }
 
 impl FakeLibrary {
@@ -382,6 +395,11 @@ impl FakeLibrary {
             questions: Default::default(),
             answers: Default::default(),
             answer_delay: Duration::ZERO,
+            folder: Default::default(),
+            folder_reasons: Default::default(),
+            lists: Default::default(),
+            picks: Default::default(),
+            added: Default::default(),
         }
     }
 }
@@ -474,6 +492,169 @@ impl magnitide_plugins_wasm::LibraryAccess for FakeLibrary {
         self.questions.lock().unwrap().push(format!("{question} ({placeholder})"));
         self.answers.lock().unwrap().pop_front().flatten().map(|_| "Jamie".to_owned())
     }
+
+    fn select(&self, question: &str, items: &[magnitide_plugins_wasm::SelectItem], multiple: bool) -> Option<Vec<u32>> {
+        self.questions.lock().unwrap().push(format!("{question} (pick {})", if multiple { "any" } else { "one" }));
+        self.lists.lock().unwrap().push(
+            items
+                .iter()
+                .map(|i| {
+                    format!(
+                        "{}|{}|{}|{}|{}",
+                        i.title,
+                        i.subtitle,
+                        i.note,
+                        i.selected,
+                        i.disabled.as_deref().unwrap_or("-")
+                    )
+                })
+                .collect(),
+        );
+        self.picks.lock().unwrap().pop_front().flatten()
+    }
+
+    fn pick_folder(&self, reason: &str) -> Option<PathBuf> {
+        self.folder_reasons.lock().unwrap().push(reason.to_owned());
+        self.folder.lock().unwrap().clone()
+    }
+
+    fn find_book(&self, title: &str, _author: Option<&str>) -> Option<i64> {
+        self.books.lock().unwrap().iter().find(|b| b.title.eq_ignore_ascii_case(title)).map(|b| b.id)
+    }
+
+    fn add_book(
+        &self,
+        files: &[PathBuf],
+        meta: Option<&BookMetadata>,
+        join: bool,
+    ) -> Result<magnitide_plugins_wasm::BookAdded, String> {
+        let title = meta.and_then(|m| m.title.clone());
+        let files = files
+            .iter()
+            .map(|f| {
+                let text = std::fs::read_to_string(f).map_err(|e| e.to_string())?;
+                Ok(format!("{}: {text}", f.file_name().unwrap().to_string_lossy()))
+            })
+            .collect::<Result<Vec<String>, String>>()?;
+        self.added.lock().unwrap().push((files, title.clone(), join));
+        let mut books = self.books.lock().unwrap();
+        let id = books.len() as i64 + 1;
+        books.push(magnitide_catalog::Book { id, title: title.unwrap_or_default(), ..Default::default() });
+        Ok(magnitide_plugins_wasm::BookAdded::New(id))
+    }
+}
+
+#[test]
+fn a_library_action_brings_in_books_from_a_folder_the_user_gives() {
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut plugins = WasmPlugins::new(dir.path().join("plugins")).unwrap();
+    plugins.set_call_timeout(Duration::from_millis(100));
+    let lib = Arc::new(FakeLibrary::new(&dir.path().join("library")));
+    // A folder of the user's, with a file beside it that was never given.
+    let shelf = dir.path().join("Shelf");
+    std::fs::create_dir_all(shelf.join("More")).unwrap();
+    std::fs::write(shelf.join("dune.txt"), "the spice must flow").unwrap();
+    std::fs::write(shelf.join("solaris.txt"), "the ocean").unwrap();
+    std::fs::write(shelf.join("valis.txt"), "the empire never ended").unwrap();
+    std::fs::write(shelf.join("notes.md"), "not a book").unwrap();
+    std::fs::write(dir.path().join("private.txt"), "secret").unwrap();
+    let settings = dir.path().join("plugins/bringer/settings.json");
+    let run = |item: &str| plugins.run_action("Bringer", item, &[], lib.clone()).map(|r| r.summary);
+    let folders = || plugins.list()[0].folders.clone();
+
+    // Without the capability nothing is asked of the user, and nothing read.
+    let mgp = |caps: &str| mgp_of(dir.path(), "test-library-action", "library-action", "Bringer", caps);
+    plugins.install(&mgp("[\"write-library\"]")).unwrap();
+    *lib.folder.lock().unwrap() = Some(shelf.clone());
+    assert_eq!(run("bring").unwrap_err(), "No folder was chosen.");
+    assert!(lib.folder_reasons.lock().unwrap().is_empty());
+    assert!(plugins.log("Bringer").iter().any(|l| l.contains("capabilities = [\"user-files\"]")));
+
+    // With it, but the user declines: no folder, nothing remembered.
+    plugins.install(&mgp("[\"write-library\", \"user-files\"]")).unwrap();
+    *lib.folder.lock().unwrap() = None;
+    assert_eq!(run("bring").unwrap_err(), "No folder was chosen.");
+    assert_eq!(lib.folder_reasons.lock().unwrap().as_slice(), ["Where the books to bring in are"]);
+    assert!(folders().is_empty() && !settings.exists());
+
+    // The user gives the folder: its text files are listed to pick from, the
+    // one already in the library greyed out; the two picked are added.
+    *lib.folder.lock().unwrap() = Some(shelf.clone());
+    lib.picks.lock().unwrap().extend([Some(vec![2, 1, 0, 9]), None]);
+    assert_eq!(run("bring").unwrap(), "Added 2 books");
+    assert_eq!(
+        lib.lists.lock().unwrap()[0],
+        [
+            "dune|dune.txt|19 bytes|false|Already in the library",
+            "solaris|solaris.txt|9 bytes|true|-",
+            "valis|valis.txt|22 bytes|true|-",
+        ]
+    );
+    assert_eq!(lib.questions.lock().unwrap().last().unwrap(), "Which books? (pick any)");
+    assert_eq!(
+        lib.added.lock().unwrap().as_slice(),
+        [
+            (vec!["solaris.txt: the ocean".to_owned()], Some("solaris".to_owned()), true),
+            (vec!["valis.txt: the empire never ended".to_owned()], Some("valis".to_owned()), true),
+        ],
+        "in list order; a row that can't be picked and one that isn't there are dropped"
+    );
+    // The folder is the plugin's from then on, and what it remembered is on disk.
+    let given = folders();
+    assert_eq!(given.len(), 1);
+    assert_eq!(std::fs::canonicalize(&given[0]).unwrap(), std::fs::canonicalize(&shelf).unwrap());
+    assert!(std::fs::read_to_string(&settings).unwrap().contains("\"folder\""));
+    assert_eq!(plugins.settings_keys("Bringer").unwrap(), ["folder"]);
+
+    // The next run doesn't ask again (and here the user dismisses the list).
+    assert_eq!(run("bring").unwrap_err(), "Nothing was picked.");
+    assert_eq!(lib.folder_reasons.lock().unwrap().len(), 2, "asked twice so far: declined, then given");
+    assert!(lib.lists.lock().unwrap()[1].iter().all(|row| row.ends_with("Already in the library")));
+
+    // Reading: inside the folder yes, beside it no, however the path is written.
+    let probe = |path: &Path| {
+        let mut kept: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        kept.insert("probe".into(), path.display().to_string());
+        std::fs::write(&settings, serde_json::to_vec(&kept).unwrap()).unwrap();
+        run("probe")
+    };
+    assert_eq!(probe(&shelf.join("dune.txt")).unwrap(), "the s");
+    let outside = probe(&dir.path().join("private.txt")).unwrap_err();
+    assert!(outside.contains("isn't in a folder Bringer was given"), "{outside}");
+    let climbing = probe(&shelf.join("More/../../private.txt")).unwrap_err();
+    assert!(climbing.contains("isn't in a folder Bringer was given"), "{climbing}");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("private.txt"), shelf.join("link.txt")).unwrap();
+        let linked = probe(&shelf.join("link.txt")).unwrap_err();
+        assert!(linked.contains("isn't in a folder Bringer was given"), "a link out of the folder: {linked}");
+    }
+
+    // An update keeps the folder and the settings; taking the folder back ends the reading.
+    plugins.install(&mgp("[\"write-library\", \"user-files\"]")).unwrap();
+    assert_eq!(folders(), given);
+    assert_eq!(probe(&shelf.join("dune.txt")).unwrap(), "the s");
+    plugins.revoke_folder("Bringer", &given[0]).unwrap();
+    assert!(folders().is_empty());
+    assert!(probe(&shelf.join("dune.txt")).unwrap_err().contains("isn't in a folder"));
+
+    // Settings: the plugin forgets a key; the user clears the rest; removing the plugin removes the file.
+    assert_eq!(run("forget").unwrap(), "Remembering: probe");
+    plugins.clear_settings("Bringer").unwrap();
+    assert!(plugins.settings_keys("Bringer").unwrap().is_empty() && !settings.exists());
+    // An update that no longer asks to read folders drops the ones it had.
+    *lib.folder.lock().unwrap() = Some(shelf.clone());
+    lib.picks.lock().unwrap().push_back(Some(vec![]));
+    assert_eq!(run("bring").unwrap(), "Added 0 books");
+    assert_eq!(folders().len(), 1);
+    plugins.install(&mgp("[\"write-library\"]")).unwrap();
+    assert!(folders().is_empty());
+    assert!(settings.exists());
+    plugins.remove("Bringer").unwrap();
+    assert!(!settings.exists());
 }
 
 #[test]

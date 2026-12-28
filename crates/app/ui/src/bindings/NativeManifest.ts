@@ -7,7 +7,7 @@ import type { NativeKind } from "./NativeKind";
  */
 export type NativeManifest = { name: string, version: string, author: string, description: string, 
 /**
- * The `magnitide:plugin` API version the component was built for ("0.1").
+ * The `magnitide:plugin` API version the component was built for ("0.2").
  */
 api: string, kind: NativeKind, capabilities: Array<NativeCapability>, 
 /**

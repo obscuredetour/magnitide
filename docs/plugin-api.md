@@ -36,11 +36,22 @@ a world; a plugin implements one.
 The interface definitions are in
 [`crates/plugin-sdk/wit/plugin.wit`](../crates/plugin-sdk/wit/plugin.wit),
 package `magnitide:plugin@0.1.0`. A plugin names the API version it was built
-for in its manifest (`api = "0.1"`); the app refuses other versions with a
-clear message. Within a minor version the API only grows.
+for in its manifest (`api = "0.2"`); the app refuses versions it doesn't
+know with a clear message. The API only grows: 0.2 added `settings`,
+`files`, `library.find`, `library.add-book` and `ui.select` to 0.1, a plugin
+built for 0.1 runs unchanged, and a plugin that uses any of the additions
+says `api = "0.2"` so an older Magnitide refuses it by name instead of
+failing to load it.
 
 Imports every world gets:
 
+- `settings`: what the plugin remembers between runs, as text under names
+  of its own: `get(key)`, `set(key, value)`, `remove(key)`, `keys()`. Kept
+  in `settings.json` in the plugin's folder, through updates, until the
+  plugin is removed or the user clears it in Settings › Plugins. A key is
+  up to 128 bytes, a value 64 KiB, everything together 1 MiB. Anyone with
+  the computer can read the file, so keep secrets out of it: derive them
+  each run, or ask.
 - `log.log(level, text)`: lines for the plugin's log, shown in Settings ›
   Plugins. The last 400 lines per plugin are kept.
 - `http.fetch(request) -> result<response, string>`: HTTP through
@@ -112,7 +123,7 @@ optional: leave out what the file doesn't say.
   ("Tagged 12 books"); an error is shown as one. The run is a job in
   Magnitide's job bar, with the plugin's status lines as its progress.
 
-A library action imports two more interfaces:
+A library action imports three more interfaces:
 
 - `library`: the open library. `fields()` (the custom fields), `books(ids)`
   (title, authors, series, publisher, published, rating, languages,
@@ -127,20 +138,90 @@ A library action imports two more interfaces:
   sandbox and returns its `/in/…` path. Edits go through the same paths as
   Magnitide's own editor (names synced, files renamed, write-back), and
   the library view reloads when the action is done.
+
+  Adding a book, also with `write-library`: `add-book(files, meta,
+  if-exists)` takes the book's formats as files the plugin wrote under
+  `/out/` (one per format) and stores them as adding files does: import
+  hooks run, the metadata and cover are read from the best file, the
+  folder and file names are Magnitide's. What `meta` sets is used over
+  what the file says; pass none to take the file's word. `if-exists` is
+  `join` (a book already there with the same title and first author gets
+  the formats it lacks, which is what dropping the files on Magnitide
+  does) or `add` (a new book regardless). The answer is the book's id and
+  what happened: `added`, `joined` or `already-there` (it had every format
+  given; nothing was stored). `find(title, author)` says which book `join`
+  would pick, so a plugin can show what's already in the library before
+  it adds anything.
+- `files`: folders on the computer, read-only, with the `user-files`
+  capability and only the ones the user gives. `pick-folder(reason)` asks
+  for one: Magnitide shows the plugin's name and its reason, then the
+  system's folder panel, and returns the path or none. The folder stays
+  the plugin's to read on later runs (`folders()` lists them) until the
+  user removes it in Settings › Plugins, so remember the path in
+  `settings` and ask only when it's gone. `list-folder(path)` gives a
+  folder's entries (name, whether it's a folder, size, modified time),
+  `read(path, offset, length)` a piece of a file (16 MiB at most a call;
+  the SDK's `files::read_all` reads a whole one), and `open(path)` copies
+  a file into the sandbox and returns its `/in/…` path, for code that
+  wants a real file (a zip reader, a database). Every path is resolved
+  first, links included, and refused unless it lands inside a folder the
+  user gave. There's nothing to write with.
 - `ui`: `status(text)` for a line of progress, `progress(done, total)`
   for how far along, and questions: `ask(question, choices)` shows the
   choices as buttons and returns the index taken, or none when dismissed;
-  `ask-text(question, placeholder)` asks for a line of text. The action
-  waits; the time it waits isn't counted against its deadline. The SDK adds
-  `ui::confirm(question)` for a yes-or-no. On a server there's nobody to
-  ask, so a question is answered by policy (today: dismissed); ask only
-  what the action can do without.
+  `ask-text(question, placeholder)` asks for a line of text;
+  `select(question, items, multiple)` shows a list to pick rows from and
+  returns their indexes. A row has a `title`, a `subtitle` under it, a
+  short `note` at its end (a format, a size), whether it starts ticked,
+  and a `disabled-reason` for a row that can't be picked ("Already in the
+  library"). Up to 5000 rows; the dialog filters them as the user types.
+  The action waits; the time it waits isn't counted against its deadline.
+  The SDK adds `ui::confirm(question)` for a yes-or-no and
+  `ui::item(title)` to start a row. On a server there's nobody to ask, so
+  a question is answered by policy (today: dismissed, and no folder is
+  given); ask only what the action can do without.
+
+Together these are what bringing books in from somewhere else takes (a
+plugged-in e-reader, another app's folder): ask for the folder once, list
+what's there, show it with what the library already has greyed out, and
+add what the user picks:
+
+```rust
+let folder = match settings::get("folder").filter(|f| files::folders().contains(f)) {
+    Some(folder) => folder,
+    None => {
+        let folder = files::pick_folder("Where your e-reader's books are").ok_or("No folder was chosen.")?;
+        settings::set("folder", &folder)?;
+        folder
+    }
+};
+let found: Vec<files::Entry> = files::list_folder(&folder)?.into_iter().filter(|e| e.name.ends_with(".epub")).collect();
+let rows: Vec<SelectItem> = found
+    .iter()
+    .map(|e| {
+        let mut row = ui::item(e.name.trim_end_matches(".epub"));
+        row.note = "EPUB".into();
+        row.selected = true;
+        if library::find(&row.title, None).is_some() {
+            row.disabled_reason = Some("Already in the library".into());
+        }
+        row
+    })
+    .collect();
+for i in ui::select("Which books?", &rows, true).ok_or("Nothing was picked.")? {
+    let name = &found[i as usize].name;
+    let out = format!("/out/{name}");
+    std::fs::copy(files::open(&format!("{folder}/{name}"))?, &out).map_err(|e| e.to_string())?;
+    library::add_book(&[out], None, IfExists::Join)?;
+}
+```
 
 ## The sandbox
 
-Each call to a plugin gets a fresh instance: no state survives between
-calls, a crash is a plugin error and not an app crash, and a plugin can't
-see another's memory. The instance has:
+Each call to a plugin gets a fresh instance: nothing in memory survives
+between calls (what should is kept with `settings`), a crash is a plugin
+error and not an app crash, and a plugin can't see another's memory. The
+instance has:
 
 - no filesystem, no environment, no clock beyond WASI's, no sockets. WASI
   preview 2 is linked for the language runtimes' sake (allocation, random
@@ -149,19 +230,24 @@ see another's memory. The instance has:
   link into a scratch folder, or a copy across volumes) and `/out` is a
   writable scratch folder, both gone when the call is done (a file the
   plugin handed back lives on until Magnitide has stored it). The plugin
-  never sees the library, the file's folder or its siblings;
+  never sees the library, the file's folder or its siblings. Folders the
+  user gave it (`files`) aren't mounted either: it reads them through
+  Magnitide, a call at a time, and `files.open` puts a copy under `/in`;
 - 256 MB of memory at most;
 - 60 s per call, after which it's stopped ("the plugin took too long and
   was stopped"); an import hook gets five minutes, a library action an
   hour;
-- only the host functions its capabilities allow. Today's capability is
-  `network`.
+- only the host functions its capabilities allow.
 
 What a plugin may do is in its manifest and shown in Settings when it's
 added. The capabilities are `network` (`http.fetch`), `write-library`
-(`library.edit`, `set-cover`, `add-format`) and `read-files`
-(`library.open-format`). A plugin that asks for nothing can only compute
-over its input and read the library's metadata.
+(`library.edit`, `set-cover`, `add-format`, `add-book`), `read-files`
+(`library.open-format`) and `user-files` (`files`). A plugin that asks for
+nothing can only compute over its input, read the library's metadata and
+keep its own settings. `user-files` alone opens nothing: each folder is
+the user's to give, in a dialog that names the plugin and its reason, and
+to take back: Settings › Plugins lists the folders a plugin may read,
+each with Remove, and what it remembers, with Forget.
 
 ## Packaging: `.mgp`
 
@@ -174,7 +260,7 @@ name = "Open Library (plugin)"       # what Settings and Find Metadata call it
 version = "0.1.0"
 author = "Magnitide"
 description = "Looks books up on Open Library"
-api = "0.1"                          # magnitide:plugin API version
+api = "0.2"                          # magnitide:plugin API version
 kind = "metadata-source"
 capabilities = ["network"]           # [] for none
 component = "plugin.wasm"            # the component inside the zip
@@ -182,9 +268,11 @@ component = "plugin.wasm"            # the component inside the zip
 
 Installed plugins live under `<app config>/plugins/<slug>/` (the slug is
 the name, lower-cased, non-alphanumerics as dashes: `open-library-plugin`),
-with `plugins.json` beside them for the enabled flags. Adding a `.mgp`
-whose name is already installed replaces it (an update). Removing deletes
-the folder.
+with `plugins.json` beside them for the enabled flags and the folders each
+was given. Adding a `.mgp` whose name is already installed replaces it (an
+update): its `settings.json` is kept, and its folders too while the new
+version still declares `user-files`. Removing deletes the folder, settings
+included.
 
 ## Writing one in Rust
 
@@ -288,8 +376,12 @@ them through the host: installing, a lookup, an import hook that rewrites
 a file into another format (and checks its sandbox has nothing else in
 it), a file-metadata plugin reading and writing, a library action editing
 an in-memory library (refused without `write-library`, book files through
-the sandbox, a format added), errors, a panic, a runaway loop that the
-deadline stops, the network gate, bad packages.
+the sandbox, a format added), an action that brings books in from a folder
+(refused without `user-files`, declined, given, a list picked from, books
+added, the folder and settings remembered and kept through an update,
+paths outside the folder refused however they're written, the folder
+taken back), errors, a panic, a runaway loop that the deadline stops, the
+network gate, bad packages.
 `MAGNITIDE_PLUGIN_NETWORK=1` adds a test that builds the example plugin and
 asks Open Library through it.
 
@@ -305,4 +397,4 @@ reading/writing out to both (Magnitide's plugins first), the plugin menus
 show Magnitide's actions first and calibre's after, and Settings ›
 Plugins lists Magnitide plugins first, calibre plugins below, each with
 what it handles. The TypeScript side sees `NativePlugin` (`manifest`,
-`slug`, `enabled`, `handles`).
+`slug`, `enabled`, `handles`, `folders`).

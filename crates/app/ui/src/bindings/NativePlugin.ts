@@ -13,4 +13,8 @@ slug: string, enabled: boolean,
 /**
  * What the component said it handles when it was installed.
  */
-handles: NativeHandles, };
+handles: NativeHandles, 
+/**
+ * Folders on the computer the user gave it to read (`files.pick-folder`).
+ */
+folders: Array<string>, };

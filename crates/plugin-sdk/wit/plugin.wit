@@ -1,6 +1,9 @@
 /// Magnitide's native plugin API: WebAssembly components, any language with
 /// a WIT toolchain. Versioned apart from the app; a plugin names the version
-/// it was built for in its manifest.
+/// it was built for in its manifest (`api`). The API only grows, so the
+/// package stays 0.1.0 and a plugin built for an older `api` still links:
+/// `api = "0.2"` added `settings`, `files`, `library.find`,
+/// `library.add-book` and `ui.select`.
 package magnitide:plugin@0.1.0;
 
 /// Book data, as Magnitide's metadata lookup uses it.
@@ -98,6 +101,50 @@ interface http {
     fetch: func(req: request) -> result<response, string>;
 }
 
+/// What a plugin remembers between calls (each call is a fresh instance):
+/// text by key, kept in a file in the plugin's folder that an update leaves
+/// alone and removing the plugin deletes. Needs no capability. Not for
+/// secrets: the file isn't encrypted, and Settings › Plugins can clear it.
+interface settings {
+    get: func(key: string) -> option<string>;
+    /// A key is at most 128 bytes, a value 64 KiB, all of them 1 MiB.
+    set: func(key: string, value: string) -> result<_, string>;
+    remove: func(key: string);
+    keys: func() -> list<string>;
+}
+
+/// Folders on this computer the user gave the plugin, to read. Needs the
+/// `user-files` capability. Paths are the computer's own, absolute; a path
+/// is readable when it's a granted folder or inside one, wherever links in
+/// it lead. Nothing here writes.
+interface files {
+    record entry {
+        name: string,
+        is-folder: bool,
+        /// Bytes; 0 for a folder.
+        size: u64,
+        /// Seconds since 1970, when known.
+        modified: option<u64>,
+    }
+
+    /// Ask the user for a folder: Magnitide says which plugin is asking and
+    /// shows `reason` ("Where the device's books are"), then the system's
+    /// folder dialog. The folder chosen is the plugin's to read from then
+    /// on, listed in Settings › Plugins, where it can be taken back. None
+    /// when the user declined, or when there's nobody to ask.
+    pick-folder: func(reason: string) -> option<string>;
+    /// The folders granted so far.
+    folders: func() -> list<string>;
+    /// What's in a folder, by name.
+    list-folder: func(path: string) -> result<list<entry>, string>;
+    /// Up to `length` bytes of a file from `offset`, 16 MiB a call at most;
+    /// fewer at the file's end.
+    read: func(path: string, offset: u64, length: u64) -> result<list<u8>, string>;
+    /// A file in the plugin's sandbox, read-only: its `/in/...` path, for
+    /// reading it as a file (a database, an archive).
+    open: func(path: string) -> result<string, string>;
+}
+
 /// A metadata source: asked in Find Metadata beside Magnitide's own.
 interface metadata-source {
     use types.{lookup, book-record};
@@ -177,7 +224,7 @@ interface file-metadata {
 /// The open library, for library actions. Reading is free; editing needs
 /// the `write-library` capability and book files the `read-files` one.
 interface library {
-    use types.{identifier};
+    use types.{identifier, book-metadata};
 
     /// A custom field's value (`key` without the '#': "pages").
     variant field-value {
@@ -275,6 +322,40 @@ interface library {
     /// Add a format from a file the plugin wrote under `/out/`, replacing
     /// one the book already has. Needs `write-library`.
     add-format: func(id: u64, format: string, file: string) -> result<_, string>;
+
+    /// What `add-book` does when the library has the book already (the same
+    /// title, any case, and first author).
+    enum if-exists {
+        /// Give that book the formats it lacks, as adding files does.
+        join,
+        /// Add a new book regardless.
+        add,
+    }
+
+    enum add-outcome {
+        /// A new book.
+        added,
+        /// A book already in the library got the formats it lacked.
+        joined,
+        /// That book has every format given: nothing was stored.
+        already-there,
+    }
+
+    record added-book {
+        id: u64,
+        outcome: add-outcome,
+    }
+
+    /// The book `add-book` would join: the earliest with this title (any
+    /// case) and first author ("Unknown" when none is given).
+    find: func(title: string, author: option<string>) -> option<u64>;
+
+    /// Add a book from files the plugin wrote under `/out/`, one per format
+    /// (the extension says which), as if they were dropped on the library:
+    /// import hooks run, metadata and the cover are read from the files,
+    /// the folder and file names are Magnitide's. What `meta` sets is used
+    /// over what the files say. Needs `write-library`.
+    add-book: func(files: list<string>, meta: option<book-metadata>, if-exists: if-exists) -> result<added-book, string>;
 }
 
 /// What the user sees of a running action.
@@ -289,6 +370,26 @@ interface ui {
     ask: func(question: string, choices: list<string>) -> option<u32>;
     /// Ask for a line of text; none when dismissed.
     ask-text: func(question: string, placeholder: string) -> option<string>;
+
+    /// A row of a list to pick from.
+    record select-item {
+        title: string,
+        /// A second line ("Frank Herbert"); empty for none.
+        subtitle: string,
+        /// A short note at the row's end ("EPUB"); empty for none.
+        note: string,
+        /// Ticked to begin with.
+        selected: bool,
+        /// Why the row can't be picked ("Already in the library"), shown in
+        /// place of the note; none when it can.
+        disabled-reason: option<string>,
+    }
+
+    /// Ask the user to pick from a list (5000 rows at most), with a box to
+    /// narrow it: one row, or with `multiple` any number. The indexes of
+    /// the rows picked, in list order (none of them is an answer too); none
+    /// when dismissed. Waiting doesn't count against the plugin's time.
+    select: func(question: string, items: list<select-item>, multiple: bool) -> option<list<u32>>;
 }
 
 /// A library action: menu items on the selected books (calibre's
@@ -314,6 +415,7 @@ interface library-action {
 world metadata-source-plugin {
     import log;
     import http;
+    import settings;
     export metadata-source;
 }
 
@@ -321,6 +423,7 @@ world metadata-source-plugin {
 world import-hook-plugin {
     import log;
     import http;
+    import settings;
     export import-hook;
 }
 
@@ -328,6 +431,7 @@ world import-hook-plugin {
 world file-metadata-plugin {
     import log;
     import http;
+    import settings;
     export file-metadata;
 }
 
@@ -335,7 +439,9 @@ world file-metadata-plugin {
 world library-action-plugin {
     import log;
     import http;
+    import settings;
     import library;
     import ui;
+    import files;
     export library-action;
 }

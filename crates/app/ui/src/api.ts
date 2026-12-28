@@ -565,9 +565,18 @@ export const api = {
   runNativeAction: (plugin: string, item: string, selection: number[]) =>
     invoke<NativeActionDone>('run_native_action', { plugin, item, selection }),
 
-  /** Answer a library action's question (`onPluginQuestion`): a choice, text, or neither when dismissed. */
-  answerNativeQuestion: (token: number, choice: number | null, text: string | null) =>
-    invoke<void>('answer_native_question', { token, choice, text }),
+  /** Answer a library action's question (`onPluginQuestion`): a choice, text, rows picked, or none when dismissed. */
+  answerNativeQuestion: (token: number, choice: number | null, text: string | null, picked: number[] | null) =>
+    invoke<void>('answer_native_question', { token, choice, text, picked }),
+
+  /** Take back a folder the user gave a Magnitide plugin to read. */
+  revokeNativePluginFolder: (name: string, folder: string) =>
+    invoke<NativePlugin[]>('revoke_native_plugin_folder', { name, folder }),
+
+  /** The names a Magnitide plugin has kept settings under. */
+  nativePluginSettings: (name: string) => invoke<string[]>('native_plugin_settings', { name }),
+
+  clearNativePluginSettings: (name: string) => invoke<void>('clear_native_plugin_settings', { name }),
 
   async chooseNativePlugin(): Promise<string | null> {
     const picked = await open({

@@ -1,7 +1,13 @@
 //! A library action: menu items in the book menu (under Plugins) and the
 //! toolbar's Plugins button, run on the selected books. Reads the library
-//! freely; editing needs capabilities = ["write-library"], book files
-//! "read-files". manifest.toml: kind = "library-action".
+//! freely; editing and adding books need capabilities = ["write-library"],
+//! book files "read-files", folders the user chooses "user-files".
+//! manifest.toml: kind = "library-action".
+//!
+//! Beyond what's used here: `library::add_book` and `library::find`,
+//! `files::pick_folder`/`list_folder`/`read_all`/`open`, `ui::select` for a
+//! list to pick from, and `settings::get`/`set` for what to remember
+//! between runs (docs/plugin-api.md in the Magnitide repository).
 
 use magnitide_plugin_sdk::prelude::*;
 

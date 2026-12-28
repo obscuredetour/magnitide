@@ -1,4 +1,14 @@
-import { createResource, createSignal, For, type JSX, Match, type ParentProps, Show, Switch } from 'solid-js';
+import {
+  createEffect,
+  createResource,
+  createSignal,
+  For,
+  type JSX,
+  Match,
+  type ParentProps,
+  Show,
+  Switch,
+} from 'solid-js';
 import type { Component } from 'solid-js';
 import type { LucideProps } from 'lucide-solid';
 import Blocks from 'lucide-solid/icons/blocks';
@@ -51,6 +61,7 @@ const NATIVE_CAPABILITIES: Record<NativeCapability, string> = {
   network: 'uses the network',
   'write-library': 'edits books',
   'read-files': 'reads book files',
+  'user-files': 'reads folders you choose',
 };
 
 const PLUGIN_KINDS: Record<PluginKind, string> = {
@@ -312,6 +323,33 @@ function NativePlugins(props: {
       ? p.manifest.capabilities.map((c) => NATIVE_CAPABILITIES[c]).join(', ')
       : 'works on its own, without the network';
 
+  // How many settings each plugin has kept, by name (what it remembers between runs).
+  const [kept, setKept] = createSignal<Record<string, number>>({});
+  createEffect(() => {
+    for (const p of props.plugins) {
+      const name = p.manifest.name;
+      void api.nativePluginSettings(name).then(
+        (keys) => setKept((k) => ({ ...k, [name]: keys.length })),
+        () => {},
+      );
+    }
+  });
+
+  const forget = async (p: NativePlugin) => {
+    const name = p.manifest.name;
+    const ok = await confirm({
+      title: `Forget what ${name} remembers?`,
+      message: () => 'Its saved settings are cleared. It will ask again the next time it runs.',
+      confirm: 'Forget',
+      danger: true,
+    });
+    if (!ok) return;
+    api.clearNativePluginSettings(name).then(
+      () => setKept((k) => ({ ...k, [name]: 0 })),
+      (err) => toast(errorMessage(err), { error: true }),
+    );
+  };
+
   return (
     <Column
       icon={Package}
@@ -358,6 +396,31 @@ function NativePlugins(props: {
                       <Show when={p.manifest.author}> · by {p.manifest.author}</Show> · {capabilities(p)}
                     </p>
                     <For each={nativeHandlesLines(p)}>{(line) => <p>{line}</p>}</For>
+                    <For each={p.folders}>
+                      {(folder) => (
+                        <p class="flex items-baseline gap-2">
+                          <span class="min-w-0 truncate select-text" title={folder}>
+                            May read {folder}
+                          </span>
+                          <button
+                            class="shrink-0 text-accent hover:underline"
+                            onClick={() => void run(() => api.revokeNativePluginFolder(p.manifest.name, folder))}
+                          >
+                            Remove
+                          </button>
+                        </p>
+                      )}
+                    </For>
+                    <Show when={kept()[p.manifest.name]}>
+                      {(n) => (
+                        <p class="flex items-baseline gap-2">
+                          <span>Remembers {n() === 1 ? '1 setting' : `${n()} settings`}</span>
+                          <button class="shrink-0 text-accent hover:underline" onClick={() => void forget(p)}>
+                            Forget
+                          </button>
+                        </p>
+                      )}
+                    </Show>
                     <Show when={props.errors[p.manifest.name]}>
                       {(error) => <p class="text-danger select-text">Last error: {error()}</p>}
                     </Show>
