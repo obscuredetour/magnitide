@@ -93,14 +93,13 @@ fn read_from(conn: &Connection) -> Result<Vec<(Document, Vec<NewSession>)>> {
             .collect();
         books.insert(
             id,
-            Document {
-                fingerprint: md5.map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()),
-                title: title.unwrap_or_default().trim().to_owned(),
+            // Each session says how far it got; the book itself doesn't, nor
+            // where it stands (that's in a file beside the book, see `sidecar`).
+            Document::named(
+                md5.map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()),
+                title.unwrap_or_default().trim().to_owned(),
                 authors,
-                // Each session says how far it got; the book itself doesn't.
-                percent: None,
-                left_secs: None,
-            },
+            ),
         );
     }
 
@@ -248,16 +247,7 @@ pub(crate) mod tests {
 
         assert_eq!(books.len(), 2);
         let (dune, sittings) = &books[0];
-        assert_eq!(
-            dune,
-            &Document {
-                fingerprint: Some("abc123".into()),
-                title: "Dune".into(),
-                authors: vec!["Frank Herbert".into()],
-                percent: None,
-                left_secs: None,
-            }
-        );
+        assert_eq!(dune, &Document::named(Some("abc123".into()), "Dune".into(), vec!["Frank Herbert".into()]));
         assert_eq!(
             sittings,
             &[

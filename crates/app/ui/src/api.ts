@@ -89,6 +89,7 @@ import type { LoggedBook } from './bindings/LoggedBook';
 import type { LogImport } from './bindings/LogImport';
 import type { ReadingLogData } from './bindings/ReadingLogData';
 import type { Reader } from './bindings/Reader';
+import type { ReadStatus } from './bindings/ReadStatus';
 import type { Session as ReadingSession } from './bindings/Session';
 import type { BookRow } from './bindings/BookRow';
 import type { AuthorSort } from './bindings/AuthorSort';
@@ -136,6 +137,7 @@ export type {
   LogImport,
   ReadingLogData,
   Reader,
+  ReadStatus,
   ReadingSession,
   ApplyReport,
   InstalledPlugin,
@@ -323,6 +325,8 @@ export const api = {
   /** Read KOReader's statistics file, Kobalt's database or Kobo's into the reading log (yours, or `reader`'s). */
   importReadingStatistics: (path: string, reader?: number) =>
     invoke<LogImport>('import_reading_statistics', { path, reader: reader ?? null }),
+  /** Say a logged book was finished at `at` (seconds since the epoch), whatever its e-reader says; null takes it back. */
+  sayFinished: (document: number, at: number | null) => invoke<void>('say_finished', { document, at }),
   /** Everyone the log keeps reading for: you first, then the readers added in Settings › Library Server. */
   readers: () => invoke<Reader[]>('readers'),
   /** Keep the reading of whoever signs in to the library server as `name` apart from yours. Returns every reader. */

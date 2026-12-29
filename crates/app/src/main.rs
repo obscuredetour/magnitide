@@ -180,6 +180,7 @@ fn main() {
             reading_log::readers,
             reading_log::add_reader,
             reading_log::remove_reader,
+            reading_log::say_finished,
             commands::open_library,
             commands::close_library,
             commands::create_library,

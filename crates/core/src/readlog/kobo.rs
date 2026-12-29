@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
-use super::{Document, Mark, NewSession, Snapshot, columns, on_device};
+use super::{Document, EARLIEST, Mark, NewSession, ReadStatus, Snapshot, columns, on_device};
 use crate::error::{Error, Result};
 use crate::fingerprint::partial_md5;
 
@@ -129,6 +129,8 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
         closed: Vec<i64>,
         percent: Option<u8>,
         left_secs: Option<u32>,
+        status: Option<ReadStatus>,
+        finished: Option<i64>,
     }
     let mut books: BTreeMap<String, Book> = BTreeMap::new();
     // How far through the book it is: a finished one (status 2) is all the
@@ -146,9 +148,26 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
     } else {
         "NULL"
     };
+    // Where Kobo has the book: unread (0), being read (1) or finished (2).
+    let status = if content.contains("ReadStatus") { "CAST(c.ReadStatus AS INTEGER)" } else { "NULL" };
+    // When it was last finished, which Kobo keeps for a book being read
+    // again too. Older software has only when a book was last read, which
+    // for a finished one is as near as it says. Its times are UTC, as text.
+    let finished = {
+        let last_finished =
+            content.contains("LastTimeFinishedReading").then_some("nullif(c.LastTimeFinishedReading, '')");
+        let last_read = (content.contains("DateLastRead") && content.contains("ReadStatus"))
+            .then_some("CASE WHEN c.ReadStatus = 2 THEN nullif(c.DateLastRead, '') END");
+        let said: Vec<&str> = [last_finished, last_read].into_iter().flatten().collect();
+        match said.as_slice() {
+            [] => "NULL".to_owned(),
+            said => format!("CAST(strftime('%s', coalesce({}, NULL)) AS INTEGER)", said.join(", ")),
+        }
+    };
     // The data is bytes, though Kobo files it as text.
     let mut stmt = conn.prepare(&format!(
-        "SELECT e.ContentID, e.EventType, CAST(e.ExtraData AS BLOB), c.Title, c.Attribution, {percent}, {left}
+        "SELECT e.ContentID, e.EventType, CAST(e.ExtraData AS BLOB), c.Title, c.Attribution, {percent}, {left},
+                {status}, {finished}
          FROM Event e JOIN content c ON c.ContentID = e.ContentID AND c.ContentType = ?3
          WHERE e.EventType IN (?1, ?2)",
     ))?;
@@ -161,10 +180,12 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
             r.get::<_, Option<String>>(4)?,
             r.get::<_, Option<f64>>(5).unwrap_or(None),
             r.get::<_, Option<u32>>(6).unwrap_or(None),
+            r.get::<_, Option<i64>>(7).unwrap_or(None),
+            r.get::<_, Option<i64>>(8).unwrap_or(None),
         ))
     })?;
     for row in rows {
-        let (content, kind, data, title, attribution, percent, left) = row?;
+        let (content, kind, data, title, attribution, percent, left, status, finished) = row?;
         let Some(mut times) = data.as_deref().and_then(times) else { continue };
         times.sort_unstable();
         let book = books.entry(content).or_default();
@@ -172,6 +193,13 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
         book.attribution = attribution.unwrap_or_default();
         book.percent = percent.filter(|p| (0.0..=100.0).contains(p)).map(|p| p.round() as u8);
         book.left_secs = left;
+        book.status = match status {
+            Some(1) => Some(ReadStatus::Reading),
+            Some(2) => Some(ReadStatus::Finished),
+            _ => None,
+        };
+        // Not a time from a clock that hadn't been set.
+        book.finished = finished.filter(|&at| at >= EARLIEST);
         *(if kind == OPENED { &mut book.opened } else { &mut book.closed }) = times;
     }
 
@@ -187,6 +215,8 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
             authors: authors(&book.attribution),
             percent: book.percent,
             left_secs: book.left_secs,
+            status: book.status,
+            finished: book.finished,
         };
         out.push((document, sessions));
     }
@@ -472,18 +502,75 @@ mod tests {
     }
 
     #[test]
+    fn where_kobo_has_a_book_and_when_it_was_finished() {
+        use chrono::{TimeZone, Utc};
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("KoboReader.sqlite");
+        database(
+            &db,
+            &[
+                ("a", "Dune", "Frank Herbert", &[1_000], &[1_600]),
+                ("b", "Emma", "Jane Austen", &[2_000], &[2_600]),
+                ("c", "Hyperion", "Dan Simmons", &[3_000], &[3_600]),
+                ("d", "Ulysses", "James Joyce", &[4_000], &[4_600]),
+            ],
+        );
+        let change = |sql: &str| Connection::open(&db).unwrap().execute_batch(sql).unwrap();
+        let stands = || -> Vec<(String, Option<ReadStatus>, Option<i64>)> {
+            read(&db, None).unwrap().into_iter().map(|(d, _)| (d.title, d.status, d.finished)).collect()
+        };
+        let at = |day, hour| Utc.with_ymd_and_hms(2026, 12, day, hour, 0, 0).unwrap().timestamp();
+        let book = |title: &str, status, finished| (title.to_owned(), status, finished);
+        use ReadStatus::{Finished, Reading};
+
+        // Finished, being read, unread; and nothing of when, in a database that doesn't keep it.
+        change(
+            "UPDATE content SET ReadStatus = 2 WHERE ContentID IN ('a', 'd'); UPDATE content SET ReadStatus = 1 WHERE ContentID = 'b'",
+        );
+        assert_eq!(
+            stands(),
+            [
+                book("Dune", Some(Finished), None),
+                book("Emma", Some(Reading), None),
+                book("Hyperion", None, None),
+                book("Ulysses", Some(Finished), None),
+            ]
+        );
+
+        // When a finished book was last read is as near as older software says.
+        change(
+            "ALTER TABLE content ADD COLUMN DateLastRead TEXT;
+             UPDATE content SET DateLastRead = '2026-12-20T21:00:00Z' WHERE ContentID IN ('a', 'b')",
+        );
+        assert_eq!(stands()[..2], [book("Dune", Some(Finished), Some(at(20, 21))), book("Emma", Some(Reading), None)]);
+
+        // Newer software says when: for a book being read again too, and
+        // not from a clock that hadn't been set.
+        change(
+            "ALTER TABLE content ADD COLUMN LastTimeFinishedReading TEXT;
+             UPDATE content SET LastTimeFinishedReading = '2026-12-19T10:00:00.000' WHERE ContentID = 'a';
+             UPDATE content SET LastTimeFinishedReading = '2026-12-03T08:00:00Z' WHERE ContentID = 'b';
+             UPDATE content SET LastTimeFinishedReading = '' WHERE ContentID = 'c';
+             UPDATE content SET LastTimeFinishedReading = '2000-01-01T00:00:00Z' WHERE ContentID = 'd'",
+        );
+        assert_eq!(
+            stands(),
+            [
+                book("Dune", Some(Finished), Some(at(19, 10))),
+                book("Emma", Some(Reading), Some(at(3, 8))),
+                book("Hyperion", None, None),
+                book("Ulysses", Some(Finished), None),
+            ]
+        );
+    }
+
+    #[test]
     fn kobalts_account_of_the_same_reading_is_the_one_kept() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("KoboReader.sqlite");
         database(&db, &[("store-book", "Dune", "Frank Herbert", &[1_000, 5_000, 9_000], &[1_600, 5_400, 9_900])]);
         let kobo = read(&db, None).unwrap();
-        let dune = Document {
-            fingerprint: None,
-            title: "Dune".into(),
-            authors: vec!["Frank Herbert".into()],
-            percent: None,
-            left_secs: None,
-        };
+        let dune = Document::named(None, "Dune".into(), vec!["Frank Herbert".into()]);
         let kobalt = |id: &str, started, ended| NewSession {
             id: Some(id.into()),
             started,

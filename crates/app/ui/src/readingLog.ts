@@ -11,6 +11,7 @@ import {
   type LoggedBook,
   onReadingLogChanged,
   type Reader,
+  type ReadStatus,
   type ReadingLogData,
   type ReadingSession,
 } from './api';
@@ -328,9 +329,62 @@ export function lastWeek(days: Day[], now = today()): { day: string; secs: numbe
 /** How long ago a book still counts as being read (days). */
 const CURRENT = 30;
 
+/** How far through (0–1) a book is nearly all read, and how long untouched (days) before that looks like finished. */
+const NEARLY_ALL = 0.95;
+const LEFT_ALONE = 3;
+
+/** The last second of a local day ("2026-12-20"), as seconds since the epoch. */
+const endOfDay = (day: string) => Math.floor(new Date(`${day}T23:59:59`).getTime() / 1000);
+
 /**
- * The books being read: read in the last month and not finished, the latest
- * first. `progress` is 0–1 where anything says: the reader's own percent,
+ * Say a logged book was finished on `day` (a local day), whatever its
+ * e-reader says: one left just short of its end never tells. Or with no
+ * day, take that back, and it's as the e-reader says again. Returns
+ * whether it was done.
+ */
+export async function sayFinished(book: LoggedBook, day: string | null): Promise<boolean> {
+  try {
+    await api.sayFinished(book.id, day ? endOfDay(day) : null);
+    await refreshReadingLog();
+    return true;
+  } catch (err) {
+    toast(errorMessage(err), { error: true });
+    return false;
+  }
+}
+
+/** A book finished: when, and all the time it was given. */
+export type FinishedBook = { book: LoggedBook; at: number; secs: number };
+
+/**
+ * The books finished in a year, the latest first: as their readers say
+ * (Kobo's software, and KOReader on a device that's been plugged in). A
+ * library book the log has under two names (read on two readers) is one.
+ */
+export function finishedIn(readings: LoggedReading[], year: number): FinishedBook[] {
+  const books = new Map<string, { book: LoggedBook | null; at: number; secs: number }>();
+  for (const r of readings) {
+    const key = r.book.bookId != null ? `book ${r.book.bookId}` : `logged ${r.book.id}`;
+    const b = books.get(key) ?? { book: null, at: 0, secs: 0 };
+    // Time on its other reader went to finishing it too.
+    b.secs += r.secs;
+    if (r.book.finished != null && r.book.finished > b.at) {
+      b.book = r.book;
+      b.at = r.book.finished;
+    }
+    books.set(key, b);
+  }
+  return [...books.values()]
+    .flatMap(({ book, at, secs }) => (book && new Date(at * 1000).getFullYear() === year ? [{ book, at, secs }] : []))
+    .sort((a, b) => b.at - a.at);
+}
+
+/** Whether any reader has said a book was finished: without one, how many were isn't known. */
+export const anyFinished = (readings: LoggedReading[]) => readings.some((r) => r.book.finished != null);
+
+/**
+ * The books being read: read in the last month and not finished or put
+ * aside, the latest first. `progress` is 0–1 where anything says: the reader's own percent,
  * else where its last session ended, else `synced` (a position synced
  * through the library server, by library book id).
  */
@@ -338,17 +392,20 @@ export function currentlyReading(
   readings: LoggedReading[],
   synced: (bookId: number) => number | null,
   limit = 3,
-): (LoggedReading & { progress: number | null; left: number | null })[] {
-  const since = Date.now() / 1000 - CURRENT * 86_400;
+): (LoggedReading & { progress: number | null; left: number | null; atItsEnd: boolean })[] {
+  const now = Date.now() / 1000;
+  const since = now - CURRENT * 86_400;
   return readings
-    .filter((r) => r.lastAt >= since)
+    .filter((r) => r.lastAt >= since && r.book.status !== 'finished' && r.book.status !== 'on-hold')
     .map((r) => {
       const progress =
         (r.book.percent != null ? r.book.percent / 100 : null) ??
         r.endProgress ??
         (r.book.bookId != null ? synced(r.book.bookId) : null);
       // The reader's own figure where it has one (Kobo's "hours to go"): it knows its pace.
-      return { ...r, progress, left: r.book.leftSecs ?? timeLeft(r.secs, progress) };
+      // Nearly all of it read and then left alone: finished, as likely as not, before the pages after its end.
+      const atItsEnd = progress != null && progress >= NEARLY_ALL && r.lastAt < now - LEFT_ALONE * 86_400;
+      return { ...r, progress, left: r.book.leftSecs ?? timeLeft(r.secs, progress), atItsEnd };
     })
     .filter((r) => r.progress == null || r.progress < 1)
     .sort((a, b) => b.lastAt - a.lastAt)
@@ -378,6 +435,11 @@ export type BookReading = {
   secs: number;
   longest: number;
   left: number | null;
+  /** Where the reader it was last read on says it stands, and when it was last finished (seconds since the epoch). */
+  status: ReadStatus | null;
+  finished: number | null;
+  /** The book as that reader's log has it: the one to say is finished. */
+  logged: LoggedBook | null;
 };
 
 /**
@@ -400,17 +462,23 @@ export function bookReading(
   if (!on.size) return null;
   const read = [...on].map(([day, secs]) => ({ day, secs })).sort((a, b) => (a.day < b.day ? -1 : 1));
   const secs = read.reduce((n, d) => n + d.secs, 0);
-  // The reader it was last read on says how far and how long is left.
-  const latest = readings.filter((r) => r.book.bookId === bookId).sort((a, b) => b.lastAt - a.lastAt)[0];
+  // The reader it was last read on says how far, where it stands and how long is left.
+  const logged = readings.filter((r) => r.book.bookId === bookId).sort((a, b) => b.lastAt - a.lastAt);
+  const latest = logged[0];
+  const status = latest?.book.status ?? null;
   const progress = (latest?.book.percent != null ? latest.book.percent / 100 : null) ?? latest?.endProgress ?? synced;
-  const left = progress != null && progress >= 1 ? null : (latest?.book.leftSecs ?? timeLeft(secs, progress));
+  const done = status === 'finished' || (progress != null && progress >= 1);
   return {
     days: read,
     first: read[0]?.day ?? '',
     last: read[read.length - 1]?.day ?? '',
     secs,
     longest: Math.max(...read.map((d) => d.secs)),
-    left,
+    left: done ? null : (latest?.book.leftSecs ?? timeLeft(secs, progress)),
+    status,
+    // Whichever reader it was finished on last.
+    finished: logged.reduce<number | null>((at, r) => Math.max(at ?? 0, r.book.finished ?? 0) || null, null),
+    logged: latest?.book ?? null,
   };
 }
 

@@ -281,6 +281,22 @@ one thing it writes is KOReader reading positions, in their own database.
   reading state; the Reading page can turn to another reader's log. Devices
   plugged in and plugins' `reading` are the local reader's. Nothing here is
   an account: one server password, and a name is taken at its word.
+- **Finished books** are the reading log's, not the library's: each of a
+  reader's documents has where its reading software says it stands
+  (`documents.status`: reading, finished or on hold) and when it was last
+  finished (`documents.finished`), which a book being read again keeps.
+  Kobo's software has both with the book (`content.ReadStatus`,
+  `LastTimeFinishedReading`), so they come with its sittings. KOReader keeps
+  them in each book's settings file (`metadata.<format>.lua` in its `.sdr`
+  folder: a Lua table, read by a small parser of its own in
+  `core::readlog::lua`, never run), which only a plugged-in device has:
+  nothing of it travels over KOSync or the statistics sync. Whoever read a
+  book can say they finished it (`documents.said_finished`, a column of its
+  own so no import writes over it): their word stands over the software's,
+  which often never hears (a book left at 99%), and gives way once the book
+  is read again for five minutes or more, to the software's "finished" or to
+  its "reading" away from the book's end (`standing` in `core::readlog`).
+  `user_books.status` in the library still follows synced positions alone.
 - tiny_http with four worker threads. The address shown comes from the
   network adapters, skipping VPN tunnels and virtual adapters (point-to-point,
   /32, or tunnel-like names): with a VPN up, the default route's address is

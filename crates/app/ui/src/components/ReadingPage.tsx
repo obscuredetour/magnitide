@@ -1,10 +1,11 @@
 import { createMemo, createResource, createSignal, For, type JSX, Show } from 'solid-js';
 
 import { api, type LoggedBook } from '../api';
-import { secondaryButton } from '../buttons';
+import { secondaryButton, smallButton } from '../buttons';
 import { editRevision, items, library, setDetailsOpen, setSelectedId } from '../library';
 import { percent, progressOf, readingOf } from '../reading';
 import {
+  anyFinished,
   type Binge,
   binges,
   type YearBook,
@@ -13,6 +14,8 @@ import {
   type Day,
   dayOf,
   duration,
+  type FinishedBook,
+  finishedIn,
   lastWeek,
   LOCAL_READER,
   logDays,
@@ -22,10 +25,12 @@ import {
   readers,
   readingLog,
   rhythm,
+  sayFinished,
   streaks,
   today,
   yearTotals,
 } from '../readingLog';
+import { toast } from '../toast';
 import { setPage } from '../view';
 import { plural } from '../writeback';
 import { Cover } from './Cover';
@@ -101,6 +106,19 @@ function when(secs: number): string {
   return dayLabel(day, { day: 'numeric', month: 'short' });
 }
 
+/** "today", "yesterday" or "on 20 Dec", after "finished". */
+function finishedWhen(secs: number): string {
+  const day = when(secs);
+  return day === 'today' || day === 'yesterday' ? day : `on ${day}`;
+}
+
+/** Say a book was finished the last day it was read. */
+async function markFinished(book: LoggedBook, lastAt: number): Promise<void> {
+  if (await sayFinished(book, dayOf(lastAt))) {
+    toast(`Marked ${book.title || 'the book'} as finished ${finishedWhen(lastAt)}`);
+  }
+}
+
 /** The books being read: how far, for how long, and about how long is left. */
 function CurrentlyReading() {
   // A position synced through the library server is yours: it says nothing of how far someone else is.
@@ -118,7 +136,7 @@ function CurrentlyReading() {
             {(r) => {
               const row = () => items().find((b) => b.id === r.book.bookId);
               return (
-                <li class="flex gap-3">
+                <li class="group flex gap-3">
                   <div class="relative h-[72px] w-12 flex-none overflow-hidden rounded-inset bg-element">
                     <Show when={r.book.bookId}>
                       {(id) => (
@@ -134,10 +152,25 @@ function CurrentlyReading() {
                     </Show>
                   </div>
                   <div class="min-w-0 flex-1">
-                    <p class="truncate text-sm font-semibold">
-                      <Title bookId={r.book.bookId} title={r.book.title} />
-                    </p>
-                    <p class="truncate text-xs text-muted">{r.book.authors.join(', ')}</p>
+                    <div class="flex items-start gap-2">
+                      <div class="min-w-0 flex-1">
+                        <p class="truncate text-sm font-semibold">
+                          <Title bookId={r.book.bookId} title={r.book.title} />
+                        </p>
+                        <p class="truncate text-xs text-muted">{r.book.authors.join(', ')}</p>
+                      </div>
+                      {/* Its e-reader doesn't know: a book is often left just short of its
+                          end, before the pages after it. Offered outright for one that
+                          looks it; for the rest, when pointed at. */}
+                      <button
+                        class={`${smallButton} flex-none focus-visible:opacity-100`}
+                        classList={{ 'opacity-0 group-hover:opacity-100': !r.atItsEnd }}
+                        title={`Finished ${finishedWhen(r.lastAt)}, when it was last read`}
+                        onClick={() => markFinished(r.book, r.lastAt)}
+                      >
+                        Mark as Finished
+                      </button>
+                    </div>
                     <Show when={r.progress}>
                       {(p) => (
                         <div
@@ -172,9 +205,9 @@ function CurrentlyReading() {
   );
 }
 
-function Tile(props: { value: JSX.Element; label: JSX.Element }) {
+function Tile(props: { value: JSX.Element; label: JSX.Element; title?: string }) {
   return (
-    <div class="rounded-card bg-element px-4 py-3">
+    <div class="rounded-card bg-element px-4 py-3" title={props.title}>
       <p class="font-serif text-2xl font-semibold tabular-nums">{props.value}</p>
       <p class="mt-0.5 text-xs text-muted">{props.label}</p>
     </div>
@@ -372,16 +405,63 @@ function ReadingRhythm(props: { year: number }) {
 const TOP = 5;
 
 /** A ranked card's row: a book (or a series, with no cover), what's said of it, and its figure. */
-function Ranked(props: { book?: LoggedBook; title: JSX.Element; note: string; value: string }) {
+function Ranked(props: { book?: LoggedBook; title: JSX.Element; note: string; value: string; action?: JSX.Element }) {
   return (
-    <li class="flex items-center gap-2.5">
+    <li class="group flex items-center gap-2.5">
       <Show when={props.book}>{(b) => <Thumb book={b()} class="h-9 w-6" />}</Show>
       <div class="min-w-0 flex-1">
         <p class="truncate text-sm">{props.title}</p>
         <p class="truncate text-xs text-muted">{props.note}</p>
       </div>
+      {props.action}
       <span class="flex-none text-right text-sm whitespace-nowrap text-muted tabular-nums">{props.value}</span>
     </li>
+  );
+}
+
+/** The books finished in the year, the latest first: when, and all the time each was given. */
+function Finished(props: { books: FinishedBook[]; year: number }) {
+  const [all, setAll] = createSignal(false);
+  return (
+    <section class={card}>
+      <h3 class={cardTitle}>
+        Finished in {props.year}
+        <span class="font-normal"> · {plural(props.books.length, 'book', 'books')}</span>
+      </h3>
+      <ul class="space-y-2.5">
+        <For each={all() ? props.books : props.books.slice(0, TOP)}>
+          {(b) => (
+            <Ranked
+              book={b.book}
+              title={<Title bookId={b.book.bookId} title={b.book.title} />}
+              note={[b.book.authors.join(', '), dayLabel(dayOf(b.at), { day: 'numeric', month: 'short' })]
+                .filter(Boolean)
+                .join(' · ')}
+              value={duration(b.secs)}
+              action={
+                // Finished on your word, not its e-reader's: yours to take back.
+                <Show when={b.book.saidFinished != null}>
+                  <button
+                    class={`${smallButton} flex-none opacity-0 group-hover:opacity-100 focus-visible:opacity-100`}
+                    title="You marked it as finished: take that back, and it’s as its e-reader says"
+                    onClick={() => void sayFinished(b.book, null)}
+                  >
+                    Not Finished
+                  </button>
+                </Show>
+              }
+            />
+          )}
+        </For>
+      </ul>
+      <Show when={props.books.length > TOP && !all()}>
+        <div class="mt-3 flex justify-center">
+          <button class={secondaryButton} onClick={() => setAll(true)}>
+            Show All
+          </button>
+        </div>
+      </Show>
+    </section>
   );
 }
 
@@ -556,6 +636,7 @@ export function ReadingPage() {
   const year = createMemo(() => yearTotals(logDays(), logYear()));
   const days = createMemo(() => logDays().filter((d) => d.day.startsWith(`${logYear()}-`)));
   const books = createMemo(() => yearBooks(logDays(), logYear()));
+  const finished = createMemo(() => finishedIn(logReadings(), logYear()));
   /** Whose log this is, when it isn't yours. */
   const theirName = () =>
     logReader() === LOCAL_READER ? undefined : readers().find((r) => r.id === logReader())?.name;
@@ -612,7 +693,17 @@ export function ReadingPage() {
                 />
                 <Tile value={year().secs ? duration(year().secs) : '0m'} label={`Read in ${logYear()}`} />
                 <Tile value={year().days.toLocaleString()} label={`Days read in ${logYear()}`} />
-                <Tile value={year().books.toLocaleString()} label={`Books opened in ${logYear()}`} />
+                {/* How many were finished, once any reader has said so of a book. */}
+                <Show
+                  when={anyFinished(logReadings())}
+                  fallback={<Tile value={year().books.toLocaleString()} label={`Books opened in ${logYear()}`} />}
+                >
+                  <Tile
+                    value={finished().length.toLocaleString()}
+                    label={`${finished().length === 1 ? 'Book' : 'Books'} finished in ${logYear()}`}
+                    title={`${plural(year().books, 'book', 'books')} opened in ${logYear()}`}
+                  />
+                </Show>
               </div>
               <Week />
             </div>
@@ -629,6 +720,9 @@ export function ReadingPage() {
           <div class="grid grid-cols-[minmax(0,5fr)_minmax(0,4fr)] items-start gap-4 max-[820px]:grid-cols-1">
             <Days days={days()} />
             <div class="flex min-w-0 flex-col gap-4">
+              <Show when={finished().length}>
+                <Finished books={finished()} year={logYear()} />
+              </Show>
               <Show when={books().length}>
                 <MostRead books={books()} year={logYear()} />
               </Show>

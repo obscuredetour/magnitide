@@ -4,8 +4,8 @@
 //!
 //! A connected e-reader has what its reading software recorded read as it's
 //! plugged in: a Kobo's own, and KOReader's or Kobalt's on whatever they're
-//! installed on. The same files from anywhere else (a tablet, a backup) can
-//! be imported by hand. Sessions are matched to the open library's books
+//! installed on, with which books KOReader has as finished. The same files
+//! from anywhere else (a tablet, a backup) can be imported by hand. Sessions are matched to the open library's books
 //! each time the log is asked for, so they follow library switches.
 //!
 //! Reading is one reader's (see `readlog`): yours, unless it's from
@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 
 use magnitide_core::devices::Scan;
 use magnitide_core::readlog::{
-    self, LOCAL_READER, LogImport, Reader, ReaderId, ReadingLog, Session, Source, kobalt, kobo, koreader,
+    self, LOCAL_READER, LogImport, ReadStatus, Reader, ReaderId, ReadingLog, Session, Source, kobalt, kobo, koreader,
+    sidecar,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -47,6 +48,14 @@ pub struct LoggedBook {
     percent: Option<u8>,
     /// How long the reader itself reckons the rest will take (seconds).
     left_secs: Option<u32>,
+    /// Where the reader says it stands, where it says.
+    status: Option<ReadStatus>,
+    /// When it was last finished (seconds since the epoch): as the reader
+    /// says, or for a finished book it gives no time for, when it was last read.
+    /// Both are as you said instead, where you have (`say_finished`).
+    finished: Option<i64>,
+    /// When you said you finished it, if you have.
+    said_finished: Option<i64>,
 }
 
 /// The whole log, for the views to total as they like.
@@ -126,6 +135,18 @@ pub fn device_connected(app: &AppHandle, scan: &Scan) {
             eprintln!("reading {} on {}: {e}", file.display(), scan.device.name);
         }
     }
+    // Where KOReader says its books stand (finished, and when): kept in a
+    // file beside each book, not in its statistics. For the books the log
+    // has by now, so there's nothing to note without a log.
+    let standings = sidecar::on_device(root);
+    let Some(path) = log_path(app).ok().filter(|p| p.is_file() && !standings.is_empty()) else { return };
+    match ReadingLog::open(&path).and_then(|mut log| log.note(LOCAL_READER, &standings)) {
+        Ok(0) => {}
+        Ok(_) => {
+            let _ = app.emit(READING_LOG_CHANGED_EVENT, ());
+        }
+        Err(e) => eprintln!("reading where KOReader's books stand on {}: {e}", scan.device.name),
+    }
 }
 
 /// Where the library server keeps the statistics KOReader uploads over Wi-Fi
@@ -171,6 +192,9 @@ fn read(path: &Path, reader: ReaderId, lib: Option<&crate::Loaded>) -> magnitide
             authors: d.document.authors,
             percent: d.document.percent,
             left_secs: d.document.left_secs,
+            status: d.document.status,
+            finished: d.document.finished,
+            said_finished: d.said_finished,
         })
         .collect();
     Ok(ReadingLogData { books, sessions: log.sessions(reader)? })
@@ -226,6 +250,21 @@ pub async fn import_reading_statistics(app: AppHandle, path: String, reader: Opt
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Take the word of whoever read a book in the log (`document`, a
+/// `LoggedBook`'s id) that they finished it at `at` (seconds since the
+/// epoch), whatever its e-reader says: one left just short of its end never
+/// tells. With no time, take that back.
+#[tauri::command]
+pub async fn say_finished(app: AppHandle, document: i64, at: Option<i64>) -> CmdResult<()> {
+    let path = log_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || ReadingLog::open(&path)?.say_finished(document, at))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e: magnitide_core::Error| e.to_string())?;
+    let _ = app.emit(READING_LOG_CHANGED_EVENT, ());
+    Ok(())
 }
 
 /// Everyone the log keeps reading for: you first, then the readers added

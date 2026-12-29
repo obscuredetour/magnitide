@@ -24,6 +24,11 @@
 //! `users` row has: [`LOCAL_READER`] is "local", whoever uses this computer,
 //! as [`crate::LOCAL_USER`] is in a library. Others are the people who sign
 //! in to the library server under a name of their own.
+//!
+//! Beside its sittings a book has where its reader says it stands
+//! ([`ReadStatus`]) and when it was last finished, from the readers that
+//! say: Kobo's software keeps both with the book, and KOReader in a file
+//! beside each book ([`sidecar`]), not in its statistics.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -38,10 +43,12 @@ use crate::error::Result;
 pub mod kobalt;
 pub mod kobo;
 pub mod koreader;
+mod lua;
 mod position;
+pub mod sidecar;
 
 /// The store's schema version (`PRAGMA user_version`).
-const SCHEMA: i64 = 5;
+const SCHEMA: i64 = 6;
 
 pub type ReaderId = i64;
 
@@ -106,6 +113,37 @@ impl Source {
     }
 }
 
+/// Where a reader says a book stands. A book it says nothing of (or calls
+/// unread) has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "kebab-case")]
+pub enum ReadStatus {
+    Reading,
+    Finished,
+    /// Put aside (KOReader's "On hold").
+    OnHold,
+}
+
+impl ReadStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            ReadStatus::Reading => "reading",
+            ReadStatus::Finished => "finished",
+            ReadStatus::OnHold => "on-hold",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "reading" => Some(ReadStatus::Reading),
+            "finished" => Some(ReadStatus::Finished),
+            "on-hold" => Some(ReadStatus::OnHold),
+            _ => None,
+        }
+    }
+}
+
 /// A book as a reader names it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Document {
@@ -118,6 +156,32 @@ pub struct Document {
     /// How long the reader itself reckons the rest will take (seconds),
     /// where it keeps such a figure.
     pub left_secs: Option<u32>,
+    /// Where the reader says it stands, where it says.
+    pub status: Option<ReadStatus>,
+    /// When it was last finished (seconds since the epoch), where the
+    /// reader says: a book being read again keeps the last time.
+    pub finished: Option<i64>,
+}
+
+impl Document {
+    /// A book by its names alone, with nothing said of how far it is.
+    pub fn named(fingerprint: Option<String>, title: String, authors: Vec<String>) -> Self {
+        Self { fingerprint, title, authors, percent: None, left_secs: None, status: None, finished: None }
+    }
+}
+
+/// Where a book stands, as a reader notes it apart from its sittings (see
+/// [`ReadingLog::note`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Standing {
+    /// The reader's fingerprint of the file, if it's known.
+    pub fingerprint: Option<String>,
+    /// The book's title, as the reader has it.
+    pub title: String,
+    pub status: ReadStatus,
+    /// When it was finished (seconds since the epoch), for a finished book
+    /// whose reader says when.
+    pub finished: Option<i64>,
 }
 
 /// One sitting with a book, as an importer made it.
@@ -151,11 +215,45 @@ pub struct Mark {
     pub pages: u32,
 }
 
-/// A stored book.
+/// A stored book. Where it stands and when it was finished are as its
+/// reading software says, unless whoever read it has said they finished it
+/// ([`ReadingLog::say_finished`]): then it's finished, and when they say.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredDocument {
     pub id: i64,
     pub document: Document,
+    /// When they said they finished it (seconds since the epoch), if they have.
+    pub said_finished: Option<i64>,
+}
+
+/// This much reading (seconds) after someone said they finished a book,
+/// and they're reading it again: less is a look at it.
+const AGAIN: i64 = 300;
+
+/// A book its reader has at least this far (0–100) is at its end: reading
+/// there after it was finished is the pages after the story (a preview of
+/// the next book, say), not the book again.
+const AT_ITS_END: u8 = 90;
+
+/// Where a book stands and when it was last finished, given what its
+/// reading software says (`theirs`), how far it has the book, when whoever
+/// read it said they finished it, and how long it was read after that.
+///
+/// Their word stands over the software's, which often never hears of it (a
+/// book left at 99%, before the pages after its end). It gives way once the
+/// book is being read again: to the software's "finished" with a later
+/// time, or to its "reading" away from the book's end.
+fn standing(
+    theirs: (Option<ReadStatus>, Option<i64>),
+    percent: Option<u8>,
+    said: Option<i64>,
+    read_since: i64,
+) -> (Option<ReadStatus>, Option<i64>) {
+    let Some(said) = said else { return theirs };
+    let (status, finished) = theirs;
+    let again =
+        read_since >= AGAIN && (status == Some(ReadStatus::Finished) || !percent.is_some_and(|p| p >= AT_ITS_END));
+    if again { (status, finished.max(Some(said))) } else { (Some(ReadStatus::Finished), Some(said)) }
 }
 
 /// A stored session.
@@ -297,6 +395,19 @@ impl ReadingLog {
                  DROP INDEX documents_fingerprint;
                  CREATE INDEX documents_reader ON documents (reader_id, fingerprint);
                  PRAGMA user_version = 5;
+                 COMMIT;",
+            )?;
+        }
+        if version < 6 {
+            conn.execute_batch(
+                "BEGIN;
+                 -- Where the reader says the book stands: 'reading', 'finished' or 'on-hold'.
+                 ALTER TABLE documents ADD COLUMN status TEXT;
+                 -- When the reader says it was last finished, in seconds since the epoch.
+                 ALTER TABLE documents ADD COLUMN finished INTEGER;
+                 -- When whoever read it says they finished it (in Magnitide), likewise.
+                 ALTER TABLE documents ADD COLUMN said_finished INTEGER;
+                 PRAGMA user_version = 6;
                  COMMIT;",
             )?;
         }
@@ -539,27 +650,85 @@ impl ReadingLog {
         Ok(told.len())
     }
 
+    /// Note where `reader`'s books stand, for reading software that keeps
+    /// that apart from the reading itself (KOReader, see [`sidecar`]). Only
+    /// books the log already has reading for are told: by fingerprint, or
+    /// for a note without one, by title where one book of theirs has it.
+    /// Returns how many books were told something new.
+    pub fn note(&mut self, reader: ReaderId, standings: &[Standing]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut told = 0;
+        for s in standings {
+            let (by, name) = match s.fingerprint.as_deref().filter(|f| !f.is_empty()) {
+                Some(fingerprint) => ("fingerprint = ?2", fingerprint),
+                None => ("lower(trim(title)) = lower(trim(?2)) AND trim(?2) != ''", s.title.as_str()),
+            };
+            let mut found = tx
+                .prepare_cached(&format!("SELECT id FROM documents WHERE reader_id = ?1 AND {by}"))?
+                .query_map(params![reader, name], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            // A title two of their books share names neither.
+            let (Some(id), None) = (found.pop(), found.pop()) else { continue };
+            told += tx.execute(
+                "UPDATE documents SET status = ?2, finished = coalesce(?3, finished)
+                 WHERE id = ?1 AND (status IS NOT ?2 OR (?3 IS NOT NULL AND finished IS NOT ?3))",
+                params![id, s.status.as_str(), s.finished.filter(|_| s.status == ReadStatus::Finished)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(told)
+    }
+
     /// Every book the log has reading for by `reader`.
     pub fn documents(&self, reader: ReaderId) -> Result<Vec<StoredDocument>> {
+        // A finished book whose reader didn't say when was finished when it
+        // was last read, as far as the log can tell.
         let mut stmt = self.conn.prepare(
-            "SELECT id, fingerprint, title, authors, percent, left_secs FROM documents
-             WHERE reader_id = ?1 ORDER BY id",
+            "SELECT id, fingerprint, title, authors, percent, left_secs, status,
+                    CASE WHEN finished IS NULL AND status = 'finished'
+                         THEN (SELECT max(ended) FROM sessions WHERE document_id = documents.id)
+                         ELSE finished END,
+                    said_finished,
+                    (SELECT coalesce(sum(active_secs), 0) FROM sessions
+                     WHERE document_id = documents.id AND started > said_finished),
+                    (SELECT end_progress FROM sessions
+                     WHERE document_id = documents.id AND end_progress IS NOT NULL
+                     ORDER BY ended DESC LIMIT 1)
+             FROM documents WHERE reader_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([reader], |r| {
             let fingerprint: String = r.get(1)?;
             let authors: String = r.get(3)?;
+            let percent: Option<u8> = r.get(4)?;
+            // One a newer Magnitide wrote is left out, not guessed at.
+            let theirs = (r.get::<_, Option<String>>(6)?.as_deref().and_then(ReadStatus::parse), r.get(7)?);
+            let said_finished: Option<i64> = r.get(8)?;
+            // How far it is: as its reader says, or else where its last sitting ended.
+            let last_ended_at: Option<f64> = r.get(10)?;
+            let through = percent.or(last_ended_at.map(|p| (p.clamp(0.0, 1.0) * 100.0).round() as u8));
+            let (status, finished) = standing(theirs, through, said_finished, r.get(9)?);
             Ok(StoredDocument {
                 id: r.get(0)?,
                 document: Document {
                     fingerprint: Some(fingerprint).filter(|f| !f.is_empty()),
                     title: r.get(2)?,
                     authors: authors.lines().map(str::to_owned).collect(),
-                    percent: r.get(4)?,
+                    percent,
                     left_secs: r.get(5)?,
+                    status,
+                    finished,
                 },
+                said_finished,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Take the word of whoever read a book that they finished it at `at`
+    /// (seconds since the epoch), whatever its reading software says; or,
+    /// with no time, take that back. Returns whether there is such a book.
+    pub fn say_finished(&mut self, document: i64, at: Option<i64>) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE documents SET said_finished = ?2 WHERE id = ?1", params![document, at])? > 0)
     }
 
     /// Every session of `reader`'s, oldest first.
@@ -655,6 +824,7 @@ pub(crate) fn columns(conn: &Connection, table: &str) -> Result<std::collections
 fn document_id(tx: &rusqlite::Transaction<'_>, reader: ReaderId, document: &Document) -> Result<i64> {
     let authors = document.authors.join("\n");
     let fingerprint = document.fingerprint.as_deref().unwrap_or("");
+    let status = document.status.map(ReadStatus::as_str);
     let found: Option<i64> = if fingerprint.is_empty() {
         tx.query_row(
             "SELECT id FROM documents WHERE reader_id = ?3 AND fingerprint = '' AND title = ?1 AND authors = ?2",
@@ -674,18 +844,30 @@ fn document_id(tx: &rusqlite::Transaction<'_>, reader: ReaderId, document: &Docu
         // A reader that doesn't say how far it is leaves what another said.
         // One that does says how long is left too, or that it doesn't know:
         // a figure from before would be for where the book was then.
+        // Where it stands and when it was finished are kept likewise: a
+        // book being read again was still finished when it was.
         tx.execute(
             "UPDATE documents SET title = ?1, authors = ?2, percent = coalesce(?4, percent),
-               left_secs = CASE WHEN ?4 IS NULL THEN left_secs ELSE ?5 END
+               left_secs = CASE WHEN ?4 IS NULL THEN left_secs ELSE ?5 END,
+               status = coalesce(?6, status), finished = coalesce(?7, finished)
              WHERE id = ?3",
-            params![document.title, authors, id, document.percent, document.left_secs],
+            params![document.title, authors, id, document.percent, document.left_secs, status, document.finished],
         )?;
         return Ok(id);
     }
     tx.execute(
-        "INSERT INTO documents (fingerprint, title, authors, percent, left_secs, reader_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![fingerprint, document.title, authors, document.percent, document.left_secs, reader],
+        "INSERT INTO documents (fingerprint, title, authors, percent, left_secs, reader_id, status, finished)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            fingerprint,
+            document.title,
+            authors,
+            document.percent,
+            document.left_secs,
+            reader,
+            status,
+            document.finished
+        ],
     )?;
     Ok(tx.last_insert_rowid())
 }
@@ -730,13 +912,7 @@ mod tests {
     use super::*;
 
     fn doc(fingerprint: Option<&str>, title: &str, author: &str) -> Document {
-        Document {
-            fingerprint: fingerprint.map(str::to_owned),
-            title: title.into(),
-            authors: vec![author.into()],
-            percent: None,
-            left_secs: None,
-        }
+        Document::named(fingerprint.map(str::to_owned), title.into(), vec![author.into()])
     }
 
     fn sitting(started: i64, ended: i64) -> NewSession {
@@ -842,6 +1018,8 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "ALTER TABLE documents DROP COLUMN percent; ALTER TABLE documents DROP COLUMN left_secs;
+             ALTER TABLE documents DROP COLUMN status; ALTER TABLE documents DROP COLUMN finished;
+             ALTER TABLE documents DROP COLUMN said_finished;
              DROP INDEX documents_reader; ALTER TABLE documents DROP COLUMN reader_id; DROP TABLE readers;
              CREATE INDEX documents_fingerprint ON documents (fingerprint);
              PRAGMA user_version = 1;",
@@ -862,6 +1040,7 @@ mod tests {
         assert_eq!(documents.len(), 1, "a book read only by an unset clock goes");
         let dune = &documents[0].document;
         assert_eq!((dune.title.as_str(), dune.percent, dune.left_secs), ("Dune", None, None));
+        assert_eq!((dune.status, dune.finished), (None, None));
         // And so do sessions that clock timed.
         assert_eq!(
             log.sessions(LOCAL_READER).unwrap().iter().map(|s| s.started).collect::<Vec<_>>(),
@@ -914,6 +1093,157 @@ mod tests {
     }
 
     #[test]
+    fn where_a_book_stands_is_kept_and_when_it_was_finished() {
+        use ReadStatus::{Finished, Reading};
+        let mut log = ReadingLog::in_memory().unwrap();
+        let dune = |status, finished| Document { status, finished, ..doc(Some("abc"), "Dune", "Frank Herbert") };
+        let stands = |log: &ReadingLog| {
+            let d = &log.documents(LOCAL_READER).unwrap()[0].document;
+            (d.status, d.finished)
+        };
+
+        // Finished, by a reader that doesn't say when: when it was last read.
+        let sittings = vec![sitting(1_000, 1_600), sitting(5_000, 5_400)];
+        log.import(LOCAL_READER, Source::Kobo, None, &[(dune(Some(Finished), None), sittings)]).unwrap();
+        assert_eq!(stands(&log), (Some(Finished), Some(5_400)));
+        // By one that does.
+        log.import(
+            LOCAL_READER,
+            Source::Kobo,
+            None,
+            &[(dune(Some(Finished), Some(5_000)), vec![sitting(1_000, 1_600)])],
+        )
+        .unwrap();
+        assert_eq!(stands(&log), (Some(Finished), Some(5_000)));
+        // A reader that says nothing of it leaves what was known.
+        log.import(LOCAL_READER, Source::KoReader, None, &[(dune(None, None), vec![sitting(7_000, 7_600)])]).unwrap();
+        assert_eq!(stands(&log), (Some(Finished), Some(5_000)));
+        // Being read again, it was still finished when it was.
+        log.import(LOCAL_READER, Source::Kobo, None, &[(dune(Some(Reading), None), vec![sitting(9_000, 9_600)])])
+            .unwrap();
+        assert_eq!(stands(&log), (Some(Reading), Some(5_000)));
+        // And finished again.
+        log.import(
+            LOCAL_READER,
+            Source::Kobo,
+            None,
+            &[(dune(Some(Finished), Some(9_900)), vec![sitting(9_000, 9_600)])],
+        )
+        .unwrap();
+        assert_eq!(stands(&log), (Some(Finished), Some(9_900)));
+    }
+
+    #[test]
+    fn your_word_that_a_book_is_finished_stands_over_its_readers() {
+        use ReadStatus::{Finished, Reading};
+        let mut log = ReadingLog::in_memory().unwrap();
+        let dune = |percent, status, finished| Document {
+            percent,
+            status,
+            finished,
+            ..doc(Some("abc"), "Dune", "Frank Herbert")
+        };
+        let read = |log: &mut ReadingLog, document, sittings: Vec<NewSession>| {
+            log.import(LOCAL_READER, Source::Kobo, None, &[(document, sittings)]).unwrap();
+        };
+        let stands = |log: &ReadingLog| {
+            let d = &log.documents(LOCAL_READER).unwrap()[0];
+            (d.document.status, d.document.finished, d.said_finished)
+        };
+
+        // Left at 99%, before the pages after its end: its reader never hears it was finished.
+        read(&mut log, dune(Some(99), Some(Reading), None), vec![sitting(1_000, 5_000)]);
+        let id = log.documents(LOCAL_READER).unwrap()[0].id;
+        assert_eq!(stands(&log), (Some(Reading), None, None));
+        assert!(log.say_finished(id, Some(6_000)).unwrap());
+        assert_eq!(stands(&log), (Some(Finished), Some(6_000), Some(6_000)));
+        // The reader still says otherwise at the next import, and is opened for a look.
+        read(&mut log, dune(Some(99), Some(Reading), None), vec![sitting(1_000, 5_000), sitting(7_000, 7_100)]);
+        assert_eq!(stands(&log), (Some(Finished), Some(6_000), Some(6_000)));
+        // The preview at its end, read through: still not the book again.
+        read(&mut log, dune(Some(100), Some(Reading), None), vec![sitting(8_000, 9_000)]);
+        assert_eq!(stands(&log), (Some(Finished), Some(6_000), Some(6_000)));
+        // Marked finished on the reader later, with nothing more read: it was finished when you said.
+        let mut log2 = ReadingLog::in_memory().unwrap();
+        read(&mut log2, dune(Some(99), Some(Reading), None), vec![sitting(1_000, 5_000)]);
+        let id2 = log2.documents(LOCAL_READER).unwrap()[0].id;
+        log2.say_finished(id2, Some(6_000)).unwrap();
+        read(&mut log2, dune(Some(100), Some(Finished), Some(50_000)), vec![sitting(1_000, 5_000)]);
+        assert_eq!(stands(&log2), (Some(Finished), Some(6_000), Some(6_000)));
+
+        // Begun again: it's being read, and was last finished when you said.
+        read(&mut log, dune(Some(12), Some(Reading), None), vec![sitting(20_000, 21_000)]);
+        assert_eq!(stands(&log), (Some(Reading), Some(6_000), Some(6_000)));
+        // And finished again, as its reader says.
+        read(&mut log, dune(Some(100), Some(Finished), Some(30_000)), vec![sitting(25_000, 29_000)]);
+        assert_eq!(stands(&log), (Some(Finished), Some(30_000), Some(6_000)));
+
+        // Taken back, it's as its reader says; and there's no saying it of a book that isn't there.
+        assert!(log2.say_finished(id2, None).unwrap());
+        assert_eq!(stands(&log2), (Some(Finished), Some(50_000), None));
+        assert!(!log2.say_finished(id2 + 100, Some(1)).unwrap());
+    }
+
+    #[test]
+    fn a_note_of_where_books_stand_reaches_the_books_the_log_has() {
+        use ReadStatus::{Finished, OnHold, Reading};
+        let mut log = ReadingLog::in_memory().unwrap();
+        let sam = log.add_reader("Sam").unwrap();
+        let dune = doc(Some("abc"), "Dune", "Frank Herbert");
+        let emma = doc(None, "Emma", "Jane Austen");
+        log.import(
+            LOCAL_READER,
+            Source::KoReader,
+            None,
+            &[(dune.clone(), vec![sitting(1_000, 1_600)]), (emma, vec![sitting(2_000, 2_600)])],
+        )
+        .unwrap();
+        log.import(sam.id, Source::KoReader, None, &[(dune, vec![sitting(3_000, 3_600)])]).unwrap();
+        let standing = |fingerprint: Option<&str>, title: &str, status, finished| Standing {
+            fingerprint: fingerprint.map(str::to_owned),
+            title: title.into(),
+            status,
+            finished,
+        };
+        let stands = |log: &ReadingLog, reader| -> Vec<(String, Option<ReadStatus>, Option<i64>)> {
+            let documents = log.documents(reader).unwrap();
+            documents.into_iter().map(|d| (d.document.title, d.document.status, d.document.finished)).collect()
+        };
+
+        let notes = [
+            // By its fingerprint, whatever it's called there.
+            standing(Some("abc"), "Dune (Unabridged)", Finished, Some(9_000)),
+            // By its title, for want of one; and only a finished book has a day it was.
+            standing(None, " emma ", OnHold, Some(9_500)),
+            // Not a book the log has.
+            standing(Some("zzz"), "Hyperion", Finished, Some(9_700)),
+        ];
+        assert_eq!(log.note(LOCAL_READER, &notes).unwrap(), 2);
+        assert_eq!(
+            stands(&log, LOCAL_READER),
+            [("Dune".to_owned(), Some(Finished), Some(9_000)), ("Emma".to_owned(), Some(OnHold), None)]
+        );
+        // Yours, not anyone else's reading of the same book.
+        assert_eq!(stands(&log, sam.id), [("Dune".to_owned(), None, None)]);
+        // The same again tells nothing new.
+        assert_eq!(log.note(LOCAL_READER, &notes).unwrap(), 0);
+
+        // Picked up again, it was still finished when it was.
+        assert_eq!(log.note(LOCAL_READER, &[standing(Some("abc"), "Dune", Reading, None)]).unwrap(), 1);
+        assert_eq!(stands(&log, LOCAL_READER)[0], ("Dune".to_owned(), Some(Reading), Some(9_000)));
+
+        // A title two books share names neither.
+        log.import(
+            LOCAL_READER,
+            Source::KoReader,
+            None,
+            &[(doc(None, "Emma", "Somebody Else"), vec![sitting(4_000, 4_600)])],
+        )
+        .unwrap();
+        assert_eq!(log.note(LOCAL_READER, &[standing(None, "Emma", Finished, Some(9_800))]).unwrap(), 0);
+    }
+
+    #[test]
     fn a_reader_needs_a_name_of_their_own() {
         let mut log = ReadingLog::in_memory().unwrap();
         log.add_reader("Sam").unwrap();
@@ -950,22 +1280,13 @@ mod tests {
         let id = |title: &str| catalog.books.iter().find(|b| b.title == title).unwrap().id;
         let fingerprints = HashMap::from([("sent-copy".to_owned(), id("Hyperion"))]);
 
-        let stored = |n: i64, d: Document| StoredDocument { id: n, document: d };
+        let stored = |n: i64, d: Document| StoredDocument { id: n, document: d, said_finished: None };
         let documents = [
             // The fingerprint wins over a title that says otherwise.
             stored(1, doc(Some("sent-copy"), "Dune", "Frank Herbert")),
             stored(2, doc(Some("unknown"), "Dune", "Herbert, Frank")),
             stored(3, doc(None, "Dune", "Somebody Else")),
-            stored(
-                4,
-                Document {
-                    fingerprint: None,
-                    title: "Hyperion".into(),
-                    authors: vec![],
-                    percent: None,
-                    left_secs: None,
-                },
-            ),
+            stored(4, Document::named(None, "Hyperion".into(), vec![])),
             stored(5, doc(None, "Not Here", "Nobody")),
         ];
         assert_eq!(

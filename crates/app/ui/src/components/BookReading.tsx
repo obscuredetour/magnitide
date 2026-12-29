@@ -1,7 +1,18 @@
 import { createMemo, For, Show } from 'solid-js';
 
+import { smallButton } from '../buttons';
 import { progressOf, readingOf } from '../reading';
-import { addDays, type BookReading as Reading, bookReading, duration, ownDays, ownReadings } from '../readingLog';
+import {
+  addDays,
+  type BookReading as Reading,
+  bookReading,
+  dayOf,
+  duration,
+  ownDays,
+  ownReadings,
+  sayFinished,
+  today,
+} from '../readingLog';
 import { readingPageShown, setPage } from '../view';
 
 /** The most days the bars show one by one; a longer stretch shows only the days with reading. */
@@ -88,11 +99,55 @@ export function BookReading(props: { id: number; labelClass: string }) {
           <p class="text-xs text-muted">
             {[
               r().days.length > 1 ? `${date(r().first)} to ${date(r().last)}` : date(r().first),
+              // A book being read again was still finished when it was (a finished one says so below).
+              r().finished != null && r().status !== 'finished' ? `finished ${date(dayOf(r().finished!))}` : '',
+              r().status === 'on-hold' ? 'on hold' : '',
               r().left != null ? `about ${duration(r().left!)} left` : '',
             ]
               .filter(Boolean)
               .join(' · ')}
           </p>
+          {/* Finished, and when: as its e-reader says, or as you do. An e-reader
+              often never hears of it (a book left at 99%, before the pages after
+              its end), so it can be said here, the day put right, and taken back. */}
+          <Show when={r().logged}>
+            {(logged) => (
+              <Show
+                when={r().status === 'finished' && r().finished != null}
+                fallback={
+                  <button
+                    class={smallButton}
+                    title={`Finished ${date(r().last)}, the last day it was read: the day can be changed afterwards`}
+                    onClick={() => void sayFinished(logged(), r().last)}
+                  >
+                    Mark as Finished
+                  </button>
+                }
+              >
+                <div class="flex flex-wrap items-center gap-2 text-xs text-muted">
+                  <label class="flex items-center gap-2">
+                    Finished
+                    <input
+                      class="h-7 rounded-control border border-line bg-field px-2 text-fg outline-none focus:border-focus focus:ring-3 focus:ring-focus/20"
+                      type="date"
+                      value={dayOf(r().finished!)}
+                      max={today()}
+                      onChange={(e) => e.currentTarget.value && void sayFinished(logged(), e.currentTarget.value)}
+                    />
+                  </label>
+                  <Show when={logged().saidFinished != null}>
+                    <button
+                      class={smallButton}
+                      title="You marked it as finished: take that back, and it’s as its e-reader says"
+                      onClick={() => void sayFinished(logged(), null)}
+                    >
+                      Not Finished
+                    </button>
+                  </Show>
+                </div>
+              </Show>
+            )}
+          </Show>
         </section>
       )}
     </Show>
