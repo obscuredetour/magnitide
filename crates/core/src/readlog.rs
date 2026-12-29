@@ -226,6 +226,13 @@ pub struct StoredDocument {
     pub said_finished: Option<i64>,
 }
 
+/// A finished time more than this long (seconds) after a book was last read
+/// is when it was marked finished, not when it was read to its end: reading
+/// software dates a book from the mark, which can come weeks later (the
+/// book opened again to clear it away). Up to this, it's taken as given: the
+/// last pages can go by in a sitting too short to be logged.
+const MARKED_LATER: i64 = 2 * 86_400;
+
 /// This much reading (seconds) after someone said they finished a book,
 /// and they're reading it again: less is a look at it.
 const AGAIN: i64 = 300;
@@ -681,12 +688,14 @@ impl ReadingLog {
 
     /// Every book the log has reading for by `reader`.
     pub fn documents(&self, reader: ReaderId) -> Result<Vec<StoredDocument>> {
-        // A finished book whose reader didn't say when was finished when it
-        // was last read, as far as the log can tell.
+        // A finished book whose reader didn't say when, or says a time long
+        // after it was last read, was finished when it was last read, as far
+        // as the log can tell.
         let mut stmt = self.conn.prepare(
             "SELECT id, fingerprint, title, authors, percent, left_secs, status,
-                    CASE WHEN finished IS NULL AND status = 'finished'
-                         THEN (SELECT max(ended) FROM sessions WHERE document_id = documents.id)
+                    CASE WHEN status = 'finished' AND (finished IS NULL OR finished - ?2 >
+                              (SELECT max(ended) FROM sessions WHERE document_id = documents.id))
+                         THEN coalesce((SELECT max(ended) FROM sessions WHERE document_id = documents.id), finished)
                          ELSE finished END,
                     said_finished,
                     (SELECT coalesce(sum(active_secs), 0) FROM sessions
@@ -696,7 +705,7 @@ impl ReadingLog {
                      ORDER BY ended DESC LIMIT 1)
              FROM documents WHERE reader_id = ?1 ORDER BY id",
         )?;
-        let rows = stmt.query_map([reader], |r| {
+        let rows = stmt.query_map(params![reader, MARKED_LATER], |r| {
             let fingerprint: String = r.get(1)?;
             let authors: String = r.get(3)?;
             let percent: Option<u8> = r.get(4)?;
@@ -1131,6 +1140,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stands(&log), (Some(Finished), Some(9_900)));
+    }
+
+    #[test]
+    fn a_book_marked_finished_long_after_it_was_read_was_finished_when_it_was_last_read() {
+        use ReadStatus::{Finished, Reading};
+        let mut log = ReadingLog::in_memory().unwrap();
+        let dune = |status, finished| Document { status, finished, ..doc(Some("abc"), "Dune", "Frank Herbert") };
+        let read = |log: &mut ReadingLog, document, sittings: Vec<NewSession>| {
+            log.import(LOCAL_READER, Source::Kobo, None, &[(document, sittings)]).unwrap();
+        };
+        let stands = |log: &ReadingLog| {
+            let d = &log.documents(LOCAL_READER).unwrap()[0].document;
+            (d.status, d.finished)
+        };
+        let day = 86_400;
+
+        // Its last pages the next day, in a sitting too short to be logged: as its reader says.
+        read(&mut log, dune(Some(Finished), Some(1_600 + day)), vec![sitting(1_000, 1_600)]);
+        assert_eq!(stands(&log), (Some(Finished), Some(1_600 + day)));
+        // Marked finished weeks after it was last read: finished then, not when it was marked.
+        read(&mut log, dune(Some(Finished), Some(1_600 + 30 * day)), vec![sitting(1_000, 1_600)]);
+        assert_eq!(stands(&log), (Some(Finished), Some(1_600)));
+        // What its reader said is kept: read up to that time after all, it's as its reader says.
+        read(&mut log, dune(Some(Finished), None), vec![sitting(29 * day, 29 * day + 600)]);
+        assert_eq!(stands(&log), (Some(Finished), Some(1_600 + 30 * day)));
+        // Being read again, when it was finished is left as it is.
+        read(&mut log, dune(Some(Reading), None), vec![sitting(1_000, 1_600)]);
+        assert_eq!(stands(&log), (Some(Reading), Some(1_600 + 30 * day)));
     }
 
     #[test]

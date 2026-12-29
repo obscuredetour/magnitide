@@ -290,7 +290,11 @@ one thing it writes is KOReader reading positions, in their own database.
   them in each book's settings file (`metadata.<format>.lua` in its `.sdr`
   folder: a Lua table, read by a small parser of its own in
   `core::readlog::lua`, never run), which only a plugged-in device has:
-  nothing of it travels over KOSync or the statistics sync. Whoever read a
+  nothing of it travels over KOSync or the statistics sync. The software's
+  time is when the book was marked finished, which can be long after its
+  last page: the stored time is left as given, and a finished book with none,
+  or with one more than two days after its last sitting, is read back as
+  finished when that sitting ended (`MARKED_LATER`). Whoever read a
   book can say they finished it (`documents.said_finished`, a column of its
   own so no import writes over it): their word stands over the software's,
   which often never hears (a book left at 99%), and gives way once the book
