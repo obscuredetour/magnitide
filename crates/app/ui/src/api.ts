@@ -832,9 +832,13 @@ export function onReadingChanged(handler: (moved: BookReading[]) => void): Promi
   return listen<BookReading[]>('reading-changed', (e) => handler(e.payload));
 }
 
-/** The reading log gained sessions. Matches `READING_LOG_CHANGED_EVENT` in reading_log.rs. */
-export function onReadingLogChanged(handler: () => void): Promise<UnlistenFn> {
-  return listen('reading-log-changed', handler);
+/**
+ * The reading log changed: it gained reading (`gained`), or only what's said
+ * of a book did, as that it's finished. Matches `READING_LOG_CHANGED_EVENT`
+ * in reading_log.rs.
+ */
+export function onReadingLogChanged(handler: (gained: boolean) => void): Promise<UnlistenFn> {
+  return listen<boolean>('reading-log-changed', (e) => handler(e.payload === true));
 }
 
 /** Saving several books. Event name matches `BULK_PROGRESS_EVENT` in commands.rs. */

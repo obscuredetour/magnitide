@@ -328,6 +328,25 @@ impl Pending {
     }
 }
 
+/// Where the log has a book: its last day of reading and how far that got.
+fn stands(days: &[DayEnd]) -> Option<Sent> {
+    days.last().map(|d| Sent { day: d.day, percent: d.percent.floor() as u32 })
+}
+
+/// Where the log had a book when Pagebound was last asked about it and had
+/// nothing to gain (it's as far along there, or finished). Only a note to
+/// save asking again: new reading outdates it, and a review doesn't look.
+fn seen(document: u64) -> Option<Sent> {
+    settings::get(&format!("seen.{document}")).and_then(|s| Sent::parse(&s))
+}
+
+fn see(document: u64, days: &[DayEnd]) {
+    if let Some(at) = stands(days) {
+        // Going without only means asking again.
+        let _ = settings::set(&format!("seen.{document}"), &at.write());
+    }
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -359,6 +378,11 @@ fn sync(review: bool) -> Result<String, String> {
         }
         let sent = settings::get(&format!("sent.{}", book.document)).and_then(|s| Sent::parse(&s));
         if plan::to_send(&days, sent, 0).is_empty() {
+            continue;
+        }
+        // By itself: not the books held back at a review, nor those Pagebound
+        // was asked about with the log as it is and had nothing to gain.
+        if !review && (held(book.document) || seen(book.document) == stands(&days)) {
             continue;
         }
         let began = sittings.iter().map(|s| s.0).min().unwrap_or(last);
@@ -403,13 +427,18 @@ fn sync(review: bool) -> Result<String, String> {
         };
         let there = match &remote.shelved {
             // Finished or given up there: the user's word on it stands.
-            Some(s) if s.status == "finished" || s.status == "dnf" => continue,
+            Some(s) if s.status == "finished" || s.status == "dnf" => {
+                see(book.document, &days);
+                continue;
+            }
             Some(s) => s.progress,
             None => 0,
         };
-        let days = plan::to_send(&days, sent, there);
-        if !days.is_empty() {
-            pending.push(Pending { document: book.document, title, uuid, remote, began, days });
+        let ahead = plan::to_send(&days, sent, there);
+        if ahead.is_empty() {
+            see(book.document, &days);
+        } else {
+            pending.push(Pending { document: book.document, title, uuid, remote, began, days: ahead });
         }
     }
 

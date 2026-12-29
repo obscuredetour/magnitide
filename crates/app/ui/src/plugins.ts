@@ -173,9 +173,11 @@ function summary(r: ApplyReport | null, said: string[]): string {
 export function initPlugins(): void {
   void refreshGuiPlugins();
   // A plugged-in e-reader's reading comes as several imports, an event each:
-  // the actions waiting on the log run once, when they've settled.
+  // the actions waiting on the log run once, when they've settled. Only for
+  // reading: a book marked finished is no news to them.
   let settled: number | undefined;
-  void onReadingLogChanged(() => {
+  void onReadingLogChanged((gained) => {
+    if (!gained) return;
     window.clearTimeout(settled);
     settled = window.setTimeout(() => runTriggered('reading-log-changed'), 5000);
   });

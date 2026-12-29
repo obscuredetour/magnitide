@@ -29,7 +29,9 @@ use ts_rs::TS;
 use crate::AppState;
 use crate::commands::CmdResult;
 
-/// The log gained sessions. Matches `onReadingLogChanged` in api.ts.
+/// The log changed. With it, whether it gained reading (true) or only what's
+/// said of a book, as where it stands (false): the plugins waiting on the
+/// log run for reading alone. Matches `onReadingLogChanged` in api.ts.
 pub const READING_LOG_CHANGED_EVENT: &str = "reading-log-changed";
 
 /// A book with reading in the log.
@@ -118,7 +120,7 @@ fn import_file(app: &AppHandle, reader: ReaderId, file: &Path, device: Option<&S
     }
     // A session that only went on isn't new, but its time is.
     if report.sessions > 0 {
-        let _ = app.emit(READING_LOG_CHANGED_EVENT, ());
+        let _ = app.emit(READING_LOG_CHANGED_EVENT, true);
     }
     Ok(report)
 }
@@ -143,7 +145,7 @@ pub fn device_connected(app: &AppHandle, scan: &Scan) {
     match ReadingLog::open(&path).and_then(|mut log| log.note(LOCAL_READER, &standings)) {
         Ok(0) => {}
         Ok(_) => {
-            let _ = app.emit(READING_LOG_CHANGED_EVENT, ());
+            let _ = app.emit(READING_LOG_CHANGED_EVENT, false);
         }
         Err(e) => eprintln!("reading where KOReader's books stand on {}: {e}", scan.device.name),
     }
@@ -263,7 +265,7 @@ pub async fn say_finished(app: AppHandle, document: i64, at: Option<i64>) -> Cmd
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e: magnitide_core::Error| e.to_string())?;
-    let _ = app.emit(READING_LOG_CHANGED_EVENT, ());
+    let _ = app.emit(READING_LOG_CHANGED_EVENT, false);
     Ok(())
 }
 
