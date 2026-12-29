@@ -292,7 +292,7 @@ impl Bytes<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::readlog::{ReadingLog, Source};
+    use crate::readlog::{LOCAL_READER, ReadingLog, Source};
 
     /// The columns of Kobo's that are read (its own tables have many more).
     const SCHEMA: &str = "
@@ -398,7 +398,7 @@ mod tests {
 
     #[test]
     fn a_sitting_ends_where_kobo_noted_the_book_was_closed() {
-        use crate::readlog::{ReadingLog, Source};
+        use crate::readlog::{LOCAL_READER, ReadingLog, Source};
 
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("KoboReader.sqlite");
@@ -438,18 +438,22 @@ mod tests {
         assert_eq!(marks(&db).unwrap().len(), 3);
 
         let mut log = ReadingLog::open(&tmp.path().join("log.sqlite")).unwrap();
-        log.import(Source::Kobo, None, &read(&db, None).unwrap()).unwrap();
-        assert_eq!(log.mark(&marks(&db).unwrap()).unwrap(), 2);
+        log.import(LOCAL_READER, Source::Kobo, None, &read(&db, None).unwrap()).unwrap();
+        assert_eq!(log.mark(LOCAL_READER, &marks(&db).unwrap()).unwrap(), 2);
         let told = |log: &ReadingLog| -> Vec<(Source, Option<f64>, Option<f64>, u32)> {
-            log.sessions().unwrap().iter().map(|s| (s.source, s.start_progress, s.end_progress, s.pages)).collect()
+            log.sessions(LOCAL_READER)
+                .unwrap()
+                .iter()
+                .map(|s| (s.source, s.start_progress, s.end_progress, s.pages))
+                .collect()
         };
         // The second sitting began where the first was left.
         assert_eq!(told(&log), [(Source::Kobo, None, Some(0.05), 18), (Source::Kobo, Some(0.05), Some(0.12), 30)]);
 
         // Kobo has sent its notes off and forgotten them: what was learned stays.
         Connection::open(&db).unwrap().execute("DELETE FROM AnalyticsEvents", []).unwrap();
-        log.import(Source::Kobo, None, &read(&db, None).unwrap()).unwrap();
-        assert_eq!(log.mark(&marks(&db).unwrap()).unwrap(), 0);
+        log.import(LOCAL_READER, Source::Kobo, None, &read(&db, None).unwrap()).unwrap();
+        assert_eq!(log.mark(LOCAL_READER, &marks(&db).unwrap()).unwrap(), 0);
         assert_eq!(told(&log)[1], (Source::Kobo, Some(0.05), Some(0.12), 30));
 
         // Kobalt's own account of the second sitting takes its place, and keeps what Kobo knew of it.
@@ -463,7 +467,7 @@ mod tests {
             start_progress: None,
             end_progress: None,
         };
-        log.import(Source::Kobalt, None, &[(dune, vec![kobalts])]).unwrap();
+        log.import(LOCAL_READER, Source::Kobalt, None, &[(dune, vec![kobalts])]).unwrap();
         assert_eq!(told(&log), [(Source::Kobo, None, Some(0.05), 18), (Source::Kobalt, Some(0.05), Some(0.12), 30)]);
     }
 
@@ -490,22 +494,22 @@ mod tests {
             end_progress: None,
         };
         let spans = |log: &ReadingLog| -> Vec<(Source, i64)> {
-            log.sessions().unwrap().iter().map(|s| (s.source, s.started)).collect()
+            log.sessions(LOCAL_READER).unwrap().iter().map(|s| (s.source, s.started)).collect()
         };
 
         // Kobalt's first, then Kobo's: the one Kobalt has too isn't taken.
         let mut log = ReadingLog::in_memory().unwrap();
-        log.import(Source::Kobalt, None, &[(dune.clone(), vec![kobalt("{a}", 4_990, 5_500)])]).unwrap();
-        log.import(Source::Kobo, None, &kobo).unwrap();
+        log.import(LOCAL_READER, Source::Kobalt, None, &[(dune.clone(), vec![kobalt("{a}", 4_990, 5_500)])]).unwrap();
+        log.import(LOCAL_READER, Source::Kobo, None, &kobo).unwrap();
         assert_eq!(spans(&log), [(Source::Kobo, 1_000), (Source::Kobalt, 4_990), (Source::Kobo, 9_000)]);
         // Again changes nothing.
-        assert_eq!(log.import(Source::Kobo, None, &kobo).unwrap().added, 0);
-        assert_eq!(log.sessions().unwrap().len(), 3);
+        assert_eq!(log.import(LOCAL_READER, Source::Kobo, None, &kobo).unwrap().added, 0);
+        assert_eq!(log.sessions(LOCAL_READER).unwrap().len(), 3);
 
         // Kobo's first, then Kobalt's: Kobo's gives way.
         let mut log = ReadingLog::in_memory().unwrap();
-        assert_eq!(log.import(Source::Kobo, None, &kobo).unwrap().added, 3);
-        log.import(Source::Kobalt, None, &[(dune, vec![kobalt("{a}", 4_990, 5_500)])]).unwrap();
+        assert_eq!(log.import(LOCAL_READER, Source::Kobo, None, &kobo).unwrap().added, 3);
+        log.import(LOCAL_READER, Source::Kobalt, None, &[(dune, vec![kobalt("{a}", 4_990, 5_500)])]).unwrap();
         assert_eq!(spans(&log), [(Source::Kobo, 1_000), (Source::Kobalt, 4_990), (Source::Kobo, 9_000)]);
     }
 

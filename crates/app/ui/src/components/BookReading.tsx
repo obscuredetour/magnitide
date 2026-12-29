@@ -1,7 +1,7 @@
 import { createMemo, For, Show } from 'solid-js';
 
 import { progressOf, readingOf } from '../reading';
-import { addDays, type BookReading as Reading, bookReading, duration, logDays, logReadings } from '../readingLog';
+import { addDays, type BookReading as Reading, bookReading, duration, ownDays, ownReadings } from '../readingLog';
 import { readingPageShown, setPage } from '../view';
 
 /** The most days the bars show one by one; a longer stretch shows only the days with reading. */
@@ -35,7 +35,7 @@ function Figure(props: { value: string; label: string }) {
  */
 export function BookReading(props: { id: number; labelClass: string }) {
   const reading = createMemo(() =>
-    bookReading(logDays(), logReadings(), props.id, progressOf(readingOf().get(props.id)) ?? null),
+    bookReading(ownDays(), ownReadings(), props.id, progressOf(readingOf().get(props.id)) ?? null),
   );
   /** A bar a day: every day of the stretch while that's short enough to see, else the days with reading. */
   const bars = ({ days, first, last }: Reading) => {

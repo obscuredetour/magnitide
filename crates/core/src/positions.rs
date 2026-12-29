@@ -18,7 +18,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::error::Result;
 use crate::fingerprint::partial_md5;
-use crate::library::{BookId, LOCAL_USER, Library, now, timestamp};
+use crate::library::{BookId, LOCAL_USER, Library, UserId, now, timestamp};
 use crate::pages::ReadingState;
 
 /// A position as a reader synced it.
@@ -132,11 +132,29 @@ impl Library {
         Ok(known)
     }
 
-    /// Match `positions` to books, and move each matched book's reading
-    /// state on to its newest position, where that's later than the last
-    /// the library knew of (so an older sync, or one seen before, changes
-    /// nothing). At the end of the book, the book is read.
-    pub fn apply_positions(&mut self, positions: &[SyncedPosition]) -> Result<Vec<Applied>> {
+    /// The user who goes by `name` (whatever its case), added if the
+    /// library hasn't met them: someone who reads its books through the
+    /// library server under a name of their own. "local" is [`LOCAL_USER`].
+    pub fn user_named(&mut self, name: &str) -> Result<UserId> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(crate::Error::InvalidName("a user needs a name".into()));
+        }
+        let found: Option<UserId> =
+            self.conn.query_row("SELECT id FROM users WHERE name = ?1", [name], |r| r.get(0)).optional()?;
+        if let Some(id) = found {
+            return Ok(id);
+        }
+        self.conn.execute("INSERT INTO users (name, created_at) VALUES (?1, ?2)", params![name, now()])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Match `positions`, synced by `user`, to books, and move each matched
+    /// book's reading state of theirs on to its newest position, where
+    /// that's later than the last the library knew of (so an older sync, or
+    /// one seen before, changes nothing). At the end of the book, the book
+    /// is read. The states returned are the ones moved, as they now stand.
+    pub fn apply_positions(&mut self, user: UserId, positions: &[SyncedPosition]) -> Result<Vec<Applied>> {
         if positions.is_empty() {
             return Ok(Vec::new());
         }
@@ -160,7 +178,7 @@ impl Library {
             let last: Option<String> = tx
                 .query_row(
                     "SELECT last_read_at FROM user_books WHERE user_id = ?1 AND book_id = ?2",
-                    params![LOCAL_USER, book],
+                    params![user, book],
                     |r| r.get(0),
                 )
                 .optional()?
@@ -177,12 +195,12 @@ impl Library {
                  ON CONFLICT (user_id, book_id) DO UPDATE SET
                    status = CASE WHEN ?3 = 'read' OR status = 'read' THEN 'read' ELSE 'reading' END,
                    progress = ?4, last_read_at = ?5, device = ?6",
-                params![LOCAL_USER, book, status, progress, at, p.device],
+                params![user, book, status, progress, at, p.device],
             )?;
             moved.push(book);
         }
         tx.commit()?;
-        moved.into_iter().map(|book| Ok(Applied { book, state: self.reading_state(book)? })).collect()
+        moved.into_iter().map(|book| Ok(Applied { book, state: self.reading_state_of(user, book)? })).collect()
     }
 
     /// The reading state of every book that has one (being read, read, or
@@ -301,12 +319,15 @@ mod tests {
         lib.note_copy(id, "KEPUB", "sent-copy", Via::Device, Some("Kobo Libra 2")).unwrap();
 
         // Nothing matches: nothing happens.
-        assert!(lib.apply_positions(&[position("unknown", 0.5, 1_000, "Kobo")]).unwrap().is_empty());
+        assert!(lib.apply_positions(LOCAL_USER, &[position("unknown", 0.5, 1_000, "Kobo")]).unwrap().is_empty());
         assert_eq!(lib.reading_state(id).unwrap().status, "unread");
 
         // The sent copy's position, and an older one from the library file itself: the newest wins.
         let moved = lib
-            .apply_positions(&[position(&fp, 0.2, 900, "Phone"), position("sent-copy", 0.42, 1_000, "Kobo Libra 2")])
+            .apply_positions(
+                LOCAL_USER,
+                &[position(&fp, 0.2, 900, "Phone"), position("sent-copy", 0.42, 1_000, "Kobo Libra 2")],
+            )
             .unwrap();
         assert_eq!(moved.len(), 1);
         let state = &moved[0].state;
@@ -315,23 +336,48 @@ mod tests {
         assert_eq!(state.last_read_at.as_deref(), Some("1970-01-01T00:16:40Z"));
 
         // The same sync again, or an older one, changes nothing.
-        assert!(lib.apply_positions(&[position("sent-copy", 0.42, 1_000, "Kobo Libra 2")]).unwrap().is_empty());
-        assert!(lib.apply_positions(&[position("sent-copy", 0.1, 500, "Kobo Libra 2")]).unwrap().is_empty());
+        assert!(
+            lib.apply_positions(LOCAL_USER, &[position("sent-copy", 0.42, 1_000, "Kobo Libra 2")]).unwrap().is_empty()
+        );
+        assert!(
+            lib.apply_positions(LOCAL_USER, &[position("sent-copy", 0.1, 500, "Kobo Libra 2")]).unwrap().is_empty()
+        );
         assert_eq!(lib.reading_state(id).unwrap().progress, Some(0.42));
 
         // A newer one does; at the end, the book is read, and stays read.
-        let moved = lib.apply_positions(&[position(&fp, 1.0, 2_000, "Phone")]).unwrap();
+        let moved = lib.apply_positions(LOCAL_USER, &[position(&fp, 1.0, 2_000, "Phone")]).unwrap();
         assert_eq!((moved[0].state.status.as_str(), moved[0].state.device.as_deref()), ("read", Some("Phone")));
-        let moved = lib.apply_positions(&[position(&fp, 0.3, 3_000, "Phone")]).unwrap();
+        let moved = lib.apply_positions(LOCAL_USER, &[position(&fp, 0.3, 3_000, "Phone")]).unwrap();
         assert_eq!((moved[0].state.status.as_str(), moved[0].state.progress), ("read", Some(0.3)));
 
         // The app's own reader is newer still, and names no device.
         let state = lib.set_reading_progress(id, 0.5).unwrap();
         assert_eq!((state.device, state.progress), (None, Some(0.5)));
-        assert!(lib.apply_positions(&[position(&fp, 0.6, 3_500, "Phone")]).unwrap().is_empty());
+        assert!(lib.apply_positions(LOCAL_USER, &[position(&fp, 0.6, 3_500, "Phone")]).unwrap().is_empty());
 
         let states = lib.reading_states().unwrap();
         assert_eq!(states.len(), 1);
         assert_eq!((states[0].0, states[0].1.status.as_str()), (id, "read"));
+    }
+
+    #[test]
+    fn someone_elses_position_is_theirs() {
+        let (_tmp, mut lib, id, path) = library_with_epub();
+        let fp = partial_md5(&path).unwrap();
+        assert_eq!(lib.user_named("Local").unwrap(), LOCAL_USER);
+        let sam = lib.user_named(" Sam ").unwrap();
+        assert_ne!(sam, LOCAL_USER);
+        // The same person next time, whatever the case.
+        assert_eq!(lib.user_named("sam").unwrap(), sam);
+        assert!(lib.user_named("  ").is_err());
+
+        lib.apply_positions(LOCAL_USER, &[position(&fp, 0.2, 1_000, "Kobo")]).unwrap();
+        let moved = lib.apply_positions(sam, &[position(&fp, 1.0, 2_000, "Sam's Kindle")]).unwrap();
+        assert_eq!((moved[0].state.status.as_str(), moved[0].state.progress), ("read", Some(1.0)));
+        // Sam finishing it leaves where you are alone, and what the library shows.
+        let mine = lib.reading_state(id).unwrap();
+        assert_eq!((mine.status.as_str(), mine.progress, mine.device.as_deref()), ("reading", Some(0.2), Some("Kobo")));
+        assert_eq!(lib.reading_states().unwrap(), [(id, mine)]);
+        assert_eq!(lib.reading_state_of(sam, id).unwrap().device.as_deref(), Some("Sam's Kindle"));
     }
 }

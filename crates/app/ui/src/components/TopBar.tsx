@@ -1,5 +1,5 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { onCleanup, onMount, Show } from 'solid-js';
+import { For, onCleanup, onMount, Show } from 'solid-js';
 import ArrowDownWideNarrow from 'lucide-solid/icons/arrow-down-wide-narrow';
 import ArrowUpNarrowWide from 'lucide-solid/icons/arrow-up-narrow-wide';
 import ChevronLeft from 'lucide-solid/icons/chevron-left';
@@ -12,7 +12,17 @@ import X from 'lucide-solid/icons/x';
 import type { SortKey } from '../api';
 import { query, queryError, search, setSort, sort, sortDir, status } from '../library';
 import { page, setViewMode, viewMode } from '../view';
-import { importStatisticsFile, logDays, logYear, logYears, setLogYear } from '../readingLog';
+import {
+  importStatisticsFile,
+  logDays,
+  logReader,
+  logYear,
+  logYears,
+  readerLabel,
+  readers,
+  setLogYear,
+  showReader,
+} from '../readingLog';
 import { toolbarButton } from '../buttons';
 import { sidebarShown } from '../shell';
 import { CoverSizeSlider } from './CoverSizeSlider';
@@ -86,6 +96,29 @@ function YearSwitcher() {
         <Icon of={ChevronRight} />
       </button>
     </div>
+  );
+}
+
+/**
+ * Whose reading the Reading page shows, once the log keeps more than yours
+ * (readers are added in Settings › Library Server).
+ */
+function ReaderSwitcher() {
+  return (
+    <Show when={readers().length > 1}>
+      <label>
+        <span class="sr-only">Whose reading</span>
+        <Select class="h-[30px] pl-2.5" value={logReader()} onChange={(e) => showReader(Number(e.currentTarget.value))}>
+          <For each={readers()}>
+            {(r) => (
+              <option value={r.id} selected={r.id === logReader()}>
+                {readerLabel(r)}
+              </option>
+            )}
+          </For>
+        </Select>
+      </label>
+    </Show>
   );
 }
 
@@ -297,7 +330,15 @@ export function TopBar(props: Props) {
       {/* The page's main control, at the page's own left edge. */}
       <div class="flex min-w-24 flex-1" data-tauri-drag-region>
         <Show when={ready()}>
-          <Show when={!onReading()} fallback={<YearSwitcher />}>
+          <Show
+            when={!onReading()}
+            fallback={
+              <div class="flex items-center gap-3">
+                <YearSwitcher />
+                <ReaderSwitcher />
+              </div>
+            }
+          >
             <SearchField searchRef={props.searchRef} onLeaveSearch={props.onLeaveSearch} />
           </Show>
         </Show>

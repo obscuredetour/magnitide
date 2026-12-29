@@ -168,7 +168,7 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::readlog::{ReadingLog, Source};
+    use crate::readlog::{LOCAL_READER, ReadingLog, Source};
 
     /// Kobalt's `reading_sessions` (profile schema 4), as on a Kobo running 1.0 beta.
     const SCHEMA: &str = "
@@ -317,7 +317,8 @@ mod tests {
         let mut log = ReadingLog::in_memory().unwrap();
 
         database(&db, &[("{a}", "dune.epub", "Dune", "Frank Herbert", 1_000_000, 1_600_000, 300_000)]);
-        let report = log.import(Source::Kobalt, Some("Kobo"), &read(&db, Some(&device)).unwrap()).unwrap();
+        let report =
+            log.import(LOCAL_READER, Source::Kobalt, Some("Kobo"), &read(&db, Some(&device)).unwrap()).unwrap();
         assert_eq!((report.sessions, report.added), (1, 1));
 
         // The sitting went on, there's another, and the file has left the device.
@@ -329,15 +330,19 @@ mod tests {
                 ("{b}", "dune.epub", "Dune", "Frank Herbert", 9_000_000, 9_300_000, 240_000),
             ],
         );
-        let report = log.import(Source::Kobalt, Some("Kobo"), &read(&db, Some(&device)).unwrap()).unwrap();
+        let report =
+            log.import(LOCAL_READER, Source::Kobalt, Some("Kobo"), &read(&db, Some(&device)).unwrap()).unwrap();
         assert_eq!((report.sessions, report.added), (2, 1));
-        assert_eq!(log.import(Source::Kobalt, Some("Kobo"), &read(&db, Some(&device)).unwrap()).unwrap().added, 0);
+        assert_eq!(
+            log.import(LOCAL_READER, Source::Kobalt, Some("Kobo"), &read(&db, Some(&device)).unwrap()).unwrap().added,
+            0
+        );
 
-        let sessions = log.sessions().unwrap();
+        let sessions = log.sessions(LOCAL_READER).unwrap();
         let spans: Vec<(i64, i64, i64)> = sessions.iter().map(|s| (s.started, s.ended, s.active_secs)).collect();
         assert_eq!(spans, [(1_000, 2_200, 900), (9_000, 9_300, 240)]);
         // The first stays under the fingerprinted book it was filed with.
-        let documents = log.documents().unwrap();
+        let documents = log.documents(LOCAL_READER).unwrap();
         let fingerprinted = documents.iter().find(|d| d.document.fingerprint.is_some()).unwrap();
         assert_eq!(sessions[0].document, fingerprinted.id);
         assert!(sessions.iter().all(|s| s.source == Source::Kobalt));

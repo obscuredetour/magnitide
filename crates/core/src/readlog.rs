@@ -17,6 +17,13 @@
 //! names again, or, from a reader that names none, the stored sessions that
 //! overlap the ones it brings (a sitting that went on after the last import
 //! is the same sitting, longer).
+//!
+//! Reading is somebody's. The log keeps each reader's apart: a book, how
+//! far through it is and its sittings all belong to one [`Reader`]. The log
+//! isn't any library's, so a reader is known by name, the name a library's
+//! `users` row has: [`LOCAL_READER`] is "local", whoever uses this computer,
+//! as [`crate::LOCAL_USER`] is in a library. Others are the people who sign
+//! in to the library server under a name of their own.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -34,7 +41,26 @@ pub mod koreader;
 mod position;
 
 /// The store's schema version (`PRAGMA user_version`).
-const SCHEMA: i64 = 4;
+const SCHEMA: i64 = 5;
+
+pub type ReaderId = i64;
+
+/// Whoever uses this computer: the reader everything belongs to unless it
+/// came from someone else (named "local", like a library's [`crate::LOCAL_USER`]).
+pub const LOCAL_READER: ReaderId = 1;
+
+/// The longest name a reader can have: a sign-in name, not a sentence.
+const MAX_READER_NAME: usize = 64;
+
+/// Someone whose reading the log keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct Reader {
+    pub id: ReaderId,
+    /// The name they sign in to the library server with; "local" for [`LOCAL_READER`].
+    pub name: String,
+}
 
 /// The start of 2007 (UTC), before any of these readers existed. A session
 /// from earlier was timed by a clock that hadn't been set: a new device
@@ -253,15 +279,91 @@ impl ReadingLog {
                  COMMIT;"
             ))?;
         }
+        if version < 5 {
+            // Whose reading it is. Everything from before is the local
+            // reader's. A book is one reader's (how far through it is
+            // theirs), and its sittings are theirs through it. The column
+            // has no REFERENCES: SQLite won't add one with a default while
+            // foreign keys are on, so `remove_reader` takes the books itself.
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE readers (
+                     id   INTEGER PRIMARY KEY,
+                     -- The name they sign in to the library server with.
+                     name TEXT NOT NULL UNIQUE COLLATE NOCASE
+                 ) STRICT;
+                 INSERT INTO readers (id, name) VALUES (1, 'local');
+                 ALTER TABLE documents ADD COLUMN reader_id INTEGER NOT NULL DEFAULT 1;
+                 DROP INDEX documents_fingerprint;
+                 CREATE INDEX documents_reader ON documents (reader_id, fingerprint);
+                 PRAGMA user_version = 5;
+                 COMMIT;",
+            )?;
+        }
         Ok(Self { conn })
     }
 
-    /// Add what a reader recorded. A session the reader names itself
-    /// replaces the one stored under that name; for the rest, sessions
-    /// already stored for the same book from the same kind of reader that
-    /// overlap an incoming one give way to it. Everything else stays.
+    /// Everyone the log keeps reading for: the local reader first, then by name.
+    pub fn readers(&self) -> Result<Vec<Reader>> {
+        let mut stmt = self.conn.prepare("SELECT id, name FROM readers ORDER BY id != ?1, name")?;
+        let rows = stmt.query_map([LOCAL_READER], |r| Ok(Reader { id: r.get(0)?, name: r.get(1)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The reader who goes by `name` (whatever its case), if there is one.
+    pub fn reader_named(&self, name: &str) -> Result<Option<Reader>> {
+        Ok(self
+            .conn
+            .query_row("SELECT id, name FROM readers WHERE name = ?1", [name.trim()], |r| {
+                Ok(Reader { id: r.get(0)?, name: r.get(1)? })
+            })
+            .optional()?)
+    }
+
+    /// Start keeping a reader's reading apart, under the name they sign in with.
+    pub fn add_reader(&mut self, name: &str) -> Result<Reader> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(crate::Error::InvalidName("a reader needs a name".into()));
+        }
+        if name.chars().count() > MAX_READER_NAME {
+            return Err(crate::Error::InvalidName(format!(
+                "a reader's name can be {MAX_READER_NAME} characters at most"
+            )));
+        }
+        if let Some(taken) = self.reader_named(name)? {
+            return Err(crate::Error::InvalidName(if taken.id == LOCAL_READER {
+                format!("\"{}\" is this computer's own reader", taken.name)
+            } else {
+                format!("there's already a reader called \"{}\"", taken.name)
+            }));
+        }
+        self.conn.execute("INSERT INTO readers (name) VALUES (?1)", [name])?;
+        Ok(Reader { id: self.conn.last_insert_rowid(), name: name.to_owned() })
+    }
+
+    /// Forget a reader, and all the log holds of their reading. The local
+    /// reader stays. Returns whether there was such a reader.
+    pub fn remove_reader(&mut self, reader: ReaderId) -> Result<bool> {
+        if reader == LOCAL_READER {
+            return Err(crate::Error::InvalidName("this computer's own reader can't be removed".into()));
+        }
+        let tx = self.conn.transaction()?;
+        // Their sittings go with their books.
+        tx.execute("DELETE FROM documents WHERE reader_id = ?1", [reader])?;
+        let removed = tx.execute("DELETE FROM readers WHERE id = ?1", [reader])?;
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
+    /// Add what one of `reader`'s devices recorded. A session the device
+    /// names itself replaces the one stored under that name; for the rest,
+    /// sessions already stored for the same book from the same kind of
+    /// reading software that overlap an incoming one give way to it.
+    /// Everything else stays.
     pub fn import(
         &mut self,
+        reader: ReaderId,
         source: Source,
         device: Option<&str>,
         books: &[(Document, Vec<NewSession>)],
@@ -274,7 +376,7 @@ impl ReadingLog {
             }
             report.books += 1;
             report.sessions += sessions.len();
-            let id = document_id(&tx, document)?;
+            let id = document_id(&tx, reader, document)?;
             for s in sessions {
                 // Kobalt reads inside Kobo's software, which records a
                 // sitting of its own for the same reading: Kobalt's, which
@@ -286,10 +388,12 @@ impl ReadingLog {
                         // (see `mark`) goes to Kobalt's, which doesn't say.
                         let mut theirs = tx.prepare_cached(
                             "SELECT start_progress, end_progress, pages FROM sessions
-                             WHERE source = 'kobo' AND started <= ?2 AND ended >= ?1 ORDER BY started",
+                             WHERE source = 'kobo' AND started <= ?2 AND ended >= ?1
+                               AND document_id IN (SELECT id FROM documents WHERE reader_id = ?3)
+                             ORDER BY started",
                         )?;
                         let theirs = theirs
-                            .query_map(params![s.started, s.ended], |r| {
+                            .query_map(params![s.started, s.ended, reader], |r| {
                                 Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, u32>(2)?))
                             })?
                             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -299,15 +403,17 @@ impl ReadingLog {
                             pages = theirs.iter().map(|t| t.2).sum();
                         }
                         tx.execute(
-                            "DELETE FROM sessions WHERE source = 'kobo' AND started <= ?2 AND ended >= ?1",
-                            params![s.started, s.ended],
+                            "DELETE FROM sessions WHERE source = 'kobo' AND started <= ?2 AND ended >= ?1
+                               AND document_id IN (SELECT id FROM documents WHERE reader_id = ?3)",
+                            params![s.started, s.ended, reader],
                         )?;
                     }
                     Source::Kobo => {
                         let kobalts: bool = tx.query_row(
                             "SELECT EXISTS (SELECT 1 FROM sessions
-                             WHERE source = 'kobalt' AND started <= ?2 AND ended >= ?1)",
-                            params![s.started, s.ended],
+                             WHERE source = 'kobalt' AND started <= ?2 AND ended >= ?1
+                               AND document_id IN (SELECT id FROM documents WHERE reader_id = ?3))",
+                            params![s.started, s.ended, reader],
                             |r| r.get(0),
                         )?;
                         if kobalts {
@@ -322,7 +428,8 @@ impl ReadingLog {
                     // gone from the device, say).
                     // A reader that says less this time (Kobo forgets where
                     // a sitting ended once it has reported it) leaves what
-                    // was known.
+                    // was known. And with whoever it was first filed for:
+                    // a device's own name for a sitting is one sitting.
                     let updated = tx.execute(
                         "UPDATE sessions SET device = ?3, started = ?4, ended = ?5, active_secs = ?6,
                            pages = CASE WHEN ?7 > 0 THEN ?7 ELSE pages END,
@@ -376,12 +483,12 @@ impl ReadingLog {
         Ok(report)
     }
 
-    /// Note where books were when they were closed, on the sittings those
-    /// moments belong to: for readers whose sessions don't say (Kobo's
-    /// software and Kobalt inside it, see [`kobo::marks`]). A sitting ends
-    /// where its last mark was and starts where the book's mark before it
-    /// was. Returns how many sittings were told something.
-    pub fn mark(&mut self, marks: &[Mark]) -> Result<usize> {
+    /// Note where `reader`'s books were when they were closed, on the
+    /// sittings those moments belong to: for reading software whose sessions
+    /// don't say (Kobo's and Kobalt inside it, see [`kobo::marks`]). A
+    /// sitting ends where its last mark was and starts where the book's mark
+    /// before it was. Returns how many sittings were told something.
+    pub fn mark(&mut self, reader: ReaderId, marks: &[Mark]) -> Result<usize> {
         /// A mark is its sitting's when it's this close to it (seconds):
         /// the two are written a moment apart.
         const NEAR: i64 = 120;
@@ -401,10 +508,10 @@ impl ReadingLog {
             let sitting: Option<i64> = tx
                 .query_row(
                     "SELECT s.id FROM sessions s JOIN documents d ON d.id = s.document_id
-                     WHERE lower(trim(d.title)) = ?1 AND s.source IN ('kobo', 'kobalt')
+                     WHERE d.reader_id = ?4 AND lower(trim(d.title)) = ?1 AND s.source IN ('kobo', 'kobalt')
                        AND s.started - ?3 <= ?2 AND s.ended + ?3 >= ?2
                      ORDER BY abs(s.ended - ?2) LIMIT 1",
-                    params![title, m.at, NEAR],
+                    params![title, m.at, NEAR, reader],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -432,12 +539,13 @@ impl ReadingLog {
         Ok(told.len())
     }
 
-    /// Every book the log has reading for.
-    pub fn documents(&self) -> Result<Vec<StoredDocument>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, fingerprint, title, authors, percent, left_secs FROM documents ORDER BY id")?;
-        let rows = stmt.query_map([], |r| {
+    /// Every book the log has reading for by `reader`.
+    pub fn documents(&self, reader: ReaderId) -> Result<Vec<StoredDocument>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, fingerprint, title, authors, percent, left_secs FROM documents
+             WHERE reader_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([reader], |r| {
             let fingerprint: String = r.get(1)?;
             let authors: String = r.get(3)?;
             Ok(StoredDocument {
@@ -454,13 +562,15 @@ impl ReadingLog {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Every session, oldest first.
-    pub fn sessions(&self) -> Result<Vec<Session>> {
+    /// Every session of `reader`'s, oldest first.
+    pub fn sessions(&self, reader: ReaderId) -> Result<Vec<Session>> {
         let mut stmt = self.conn.prepare(
-            "SELECT document_id, source, device, started, ended, active_secs, pages, start_progress, end_progress
-             FROM sessions ORDER BY started, id",
+            "SELECT s.document_id, s.source, s.device, s.started, s.ended, s.active_secs, s.pages,
+                    s.start_progress, s.end_progress
+             FROM sessions s JOIN documents d ON d.id = s.document_id
+             WHERE d.reader_id = ?1 ORDER BY s.started, s.id",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([reader], |r| {
             let source: String = r.get(1)?;
             Ok((
                 source,
@@ -539,21 +649,26 @@ pub(crate) fn columns(conn: &Connection, table: &str) -> Result<std::collections
     Ok(stmt.query_map([table], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The stored book `document` is, adding it if it's new. A fingerprint
-/// names it where there is one (and brings its title up to date); without,
-/// its title and authors do.
-fn document_id(tx: &rusqlite::Transaction<'_>, document: &Document) -> Result<i64> {
+/// The stored book of `reader`'s that `document` is, adding it if it's new.
+/// A fingerprint names it where there is one (and brings its title up to
+/// date); without, its title and authors do.
+fn document_id(tx: &rusqlite::Transaction<'_>, reader: ReaderId, document: &Document) -> Result<i64> {
     let authors = document.authors.join("\n");
     let fingerprint = document.fingerprint.as_deref().unwrap_or("");
     let found: Option<i64> = if fingerprint.is_empty() {
         tx.query_row(
-            "SELECT id FROM documents WHERE fingerprint = '' AND title = ?1 AND authors = ?2",
-            params![document.title, authors],
+            "SELECT id FROM documents WHERE reader_id = ?3 AND fingerprint = '' AND title = ?1 AND authors = ?2",
+            params![document.title, authors, reader],
             |r| r.get(0),
         )
         .optional()?
     } else {
-        tx.query_row("SELECT id FROM documents WHERE fingerprint = ?1", [fingerprint], |r| r.get(0)).optional()?
+        tx.query_row(
+            "SELECT id FROM documents WHERE reader_id = ?2 AND fingerprint = ?1",
+            params![fingerprint, reader],
+            |r| r.get(0),
+        )
+        .optional()?
     };
     if let Some(id) = found {
         // A reader that doesn't say how far it is leaves what another said.
@@ -568,8 +683,9 @@ fn document_id(tx: &rusqlite::Transaction<'_>, document: &Document) -> Result<i6
         return Ok(id);
     }
     tx.execute(
-        "INSERT INTO documents (fingerprint, title, authors, percent, left_secs) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![fingerprint, document.title, authors, document.percent, document.left_secs],
+        "INSERT INTO documents (fingerprint, title, authors, percent, left_secs, reader_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![fingerprint, document.title, authors, document.percent, document.left_secs, reader],
     )?;
     Ok(tx.last_insert_rowid())
 }
@@ -651,8 +767,11 @@ mod tests {
         assert_eq!(kept[1].1.iter().map(|s| s.started).collect::<Vec<_>>(), vec![now]);
         // A book left with nothing isn't logged at all.
         let mut log = ReadingLog::in_memory().unwrap();
-        assert_eq!(log.import(Source::KoReader, None, &kept).unwrap(), LogImport { books: 1, sessions: 1, added: 1 });
-        assert_eq!(log.documents().unwrap().len(), 1);
+        assert_eq!(
+            log.import(LOCAL_READER, Source::KoReader, None, &kept).unwrap(),
+            LogImport { books: 1, sessions: 1, added: 1 }
+        );
+        assert_eq!(log.documents(LOCAL_READER).unwrap().len(), 1);
     }
 
     #[test]
@@ -660,19 +779,19 @@ mod tests {
         let mut log = ReadingLog::in_memory().unwrap();
         let dune = doc(Some("abc"), "Dune", "Frank Herbert");
         let first = vec![(dune.clone(), vec![sitting(1_000, 1_600), sitting(9_000, 9_300)])];
-        let report = log.import(Source::KoReader, Some("Kobo"), &first).unwrap();
+        let report = log.import(LOCAL_READER, Source::KoReader, Some("Kobo"), &first).unwrap();
         assert_eq!(report, LogImport { books: 1, sessions: 2, added: 2 });
-        assert_eq!(log.import(Source::KoReader, Some("Kobo"), &first).unwrap().added, 0);
-        assert_eq!(log.sessions().unwrap().len(), 2);
+        assert_eq!(log.import(LOCAL_READER, Source::KoReader, Some("Kobo"), &first).unwrap().added, 0);
+        assert_eq!(log.sessions(LOCAL_READER).unwrap().len(), 2);
 
         // The last sitting went on, and there's a new one.
         let later = vec![(dune.clone(), vec![sitting(9_000, 9_900), sitting(20_000, 20_500)])];
-        let report = log.import(Source::KoReader, Some("Kobo"), &later).unwrap();
+        let report = log.import(LOCAL_READER, Source::KoReader, Some("Kobo"), &later).unwrap();
         assert_eq!(report, LogImport { books: 1, sessions: 2, added: 1 });
         // What the device no longer has (the first sitting) stays.
-        let spans: Vec<(i64, i64)> = log.sessions().unwrap().iter().map(|s| (s.started, s.ended)).collect();
+        let spans: Vec<(i64, i64)> = log.sessions(LOCAL_READER).unwrap().iter().map(|s| (s.started, s.ended)).collect();
         assert_eq!(spans, [(1_000, 1_600), (9_000, 9_900), (20_000, 20_500)]);
-        assert_eq!(log.documents().unwrap().len(), 1);
+        assert_eq!(log.documents(LOCAL_READER).unwrap().len(), 1);
     }
 
     #[test]
@@ -687,12 +806,12 @@ mod tests {
             // Nothing read: not kept.
             (doc(Some("zzz"), "Unread", "Nobody"), vec![]),
         ];
-        log.import(Source::KoReader, None, &books).unwrap();
-        let documents = log.documents().unwrap();
+        log.import(LOCAL_READER, Source::KoReader, None, &books).unwrap();
+        let documents = log.documents(LOCAL_READER).unwrap();
         let titles: Vec<&str> = documents.iter().map(|d| d.document.title.as_str()).collect();
         assert_eq!(titles, ["Dune (Dune #1)", "Hyperion"]);
         assert_eq!(documents[1].document.fingerprint, None);
-        let per_document: Vec<i64> = log.sessions().unwrap().iter().map(|s| s.document).collect();
+        let per_document: Vec<i64> = log.sessions(LOCAL_READER).unwrap().iter().map(|s| s.document).collect();
         assert_eq!(per_document, [documents[0].id, documents[0].id, documents[1].id, documents[1].id]);
     }
 
@@ -701,16 +820,17 @@ mod tests {
         let mut log = ReadingLog::in_memory().unwrap();
         let dune = |percent, left_secs| Document { percent, left_secs, ..doc(Some("abc"), "Dune", "Frank Herbert") };
         let far = |log: &ReadingLog| {
-            let d = &log.documents().unwrap()[0].document;
+            let d = &log.documents(LOCAL_READER).unwrap()[0].document;
             (d.percent, d.left_secs)
         };
-        log.import(Source::Kobo, None, &[(dune(Some(40), Some(7_200)), vec![sitting(1_000, 1_600)])]).unwrap();
+        log.import(LOCAL_READER, Source::Kobo, None, &[(dune(Some(40), Some(7_200)), vec![sitting(1_000, 1_600)])])
+            .unwrap();
         assert_eq!(far(&log), (Some(40), Some(7_200)));
         // KOReader's statistics don't say.
-        log.import(Source::KoReader, None, &[(dune(None, None), vec![sitting(5_000, 5_600)])]).unwrap();
+        log.import(LOCAL_READER, Source::KoReader, None, &[(dune(None, None), vec![sitting(5_000, 5_600)])]).unwrap();
         assert_eq!(far(&log), (Some(40), Some(7_200)));
         // Further on, with no word on what's left: the old figure doesn't stand.
-        log.import(Source::Kobalt, None, &[(dune(Some(55), None), vec![sitting(9_000, 9_600)])]).unwrap();
+        log.import(LOCAL_READER, Source::Kobalt, None, &[(dune(Some(55), None), vec![sitting(9_000, 9_600)])]).unwrap();
         assert_eq!(far(&log), (Some(55), None));
     }
 
@@ -722,6 +842,8 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "ALTER TABLE documents DROP COLUMN percent; ALTER TABLE documents DROP COLUMN left_secs;
+             DROP INDEX documents_reader; ALTER TABLE documents DROP COLUMN reader_id; DROP TABLE readers;
+             CREATE INDEX documents_fingerprint ON documents (fingerprint);
              PRAGMA user_version = 1;",
         )
         .unwrap();
@@ -736,12 +858,71 @@ mod tests {
         .unwrap();
         drop(conn);
         let log = ReadingLog::open(&path).unwrap();
-        let documents = log.documents().unwrap();
+        let documents = log.documents(LOCAL_READER).unwrap();
         assert_eq!(documents.len(), 1, "a book read only by an unset clock goes");
         let dune = &documents[0].document;
         assert_eq!((dune.title.as_str(), dune.percent, dune.left_secs), ("Dune", None, None));
         // And so do sessions that clock timed.
-        assert_eq!(log.sessions().unwrap().iter().map(|s| s.started).collect::<Vec<_>>(), vec![1_792_857_308]);
+        assert_eq!(
+            log.sessions(LOCAL_READER).unwrap().iter().map(|s| s.started).collect::<Vec<_>>(),
+            vec![1_792_857_308]
+        );
+        // What was there is the local reader's, the only one there is.
+        assert_eq!(log.readers().unwrap(), [Reader { id: LOCAL_READER, name: "local".into() }]);
+    }
+
+    #[test]
+    fn each_readers_reading_is_their_own() {
+        let mut log = ReadingLog::in_memory().unwrap();
+        let sam = log.add_reader(" Sam ").unwrap();
+        assert_eq!(sam.name, "Sam");
+        assert_eq!(log.reader_named("sam").unwrap(), Some(sam.clone()));
+        assert_eq!(log.reader_named("nobody").unwrap(), None);
+        let names: Vec<String> = log.readers().unwrap().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["local", "Sam"]);
+
+        // The same file, read by both: a book each, with how far each is.
+        let dune = |percent| Document { percent, ..doc(Some("abc"), "Dune", "Frank Herbert") };
+        log.import(LOCAL_READER, Source::Kobo, None, &[(dune(Some(40)), vec![sitting(1_000, 1_600)])]).unwrap();
+        let theirs = [(dune(Some(90)), vec![sitting(1_200, 1_500), sitting(9_000, 9_300)])];
+        assert_eq!(log.import(sam.id, Source::Kobo, None, &theirs).unwrap().added, 2);
+        let far = |log: &ReadingLog, reader| log.documents(reader).unwrap()[0].document.percent;
+        assert_eq!((far(&log, LOCAL_READER), far(&log, sam.id)), (Some(40), Some(90)));
+        let spans = |log: &ReadingLog, reader| -> Vec<(i64, i64)> {
+            log.sessions(reader).unwrap().iter().map(|s| (s.started, s.ended)).collect()
+        };
+        assert_eq!(spans(&log, LOCAL_READER), [(1_000, 1_600)]);
+        assert_eq!(spans(&log, sam.id), [(1_200, 1_500), (9_000, 9_300)]);
+
+        // Kobalt's sitting replaces Kobo's for whoever read it, not for
+        // someone else reading at the same time.
+        let kobalts = NewSession { id: Some("{a}".into()), ..sitting(1_190, 1_510) };
+        log.import(sam.id, Source::Kobalt, None, &[(dune(None), vec![kobalts])]).unwrap();
+        assert_eq!(spans(&log, LOCAL_READER), [(1_000, 1_600)]);
+        assert_eq!(spans(&log, sam.id), [(1_190, 1_510), (9_000, 9_300)]);
+
+        // A mark is for its reader's sitting.
+        let mark = Mark { title: "Dune".into(), at: 1_050, progress: 0.5, pages: 4 };
+        assert_eq!(log.mark(sam.id, std::slice::from_ref(&mark)).unwrap(), 0, "Sam had no sitting then");
+        assert_eq!(log.mark(LOCAL_READER, &[mark]).unwrap(), 1);
+
+        // Sam goes, with what was Sam's; the rest stays.
+        assert!(log.remove_reader(sam.id).unwrap());
+        assert!(!log.remove_reader(sam.id).unwrap());
+        assert!(log.documents(sam.id).unwrap().is_empty() && log.sessions(sam.id).unwrap().is_empty());
+        assert_eq!(spans(&log, LOCAL_READER), [(1_000, 1_600)]);
+    }
+
+    #[test]
+    fn a_reader_needs_a_name_of_their_own() {
+        let mut log = ReadingLog::in_memory().unwrap();
+        log.add_reader("Sam").unwrap();
+        for taken in ["", "  ", "sam", "SAM ", "Local"] {
+            assert!(log.add_reader(taken).is_err(), "{taken:?}");
+        }
+        assert!(log.add_reader(&"x".repeat(MAX_READER_NAME + 1)).is_err());
+        assert!(log.remove_reader(LOCAL_READER).is_err());
+        assert_eq!(log.readers().unwrap().len(), 2);
     }
 
     #[test]

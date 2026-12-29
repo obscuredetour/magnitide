@@ -4,11 +4,14 @@
 //! matched the moment a reader syncs it, and every stored one is tried again
 //! when a library opens, for positions synced while another was.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
+use magnitide_core::LOCAL_USER;
 use magnitide_core::pages::ReadingState;
 use magnitide_core::positions::SyncedPosition;
+use magnitide_core::readlog::LOCAL_READER;
 use magnitide_server::kosync::{Position, SyncStore};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -46,13 +49,22 @@ fn synced(p: &Position) -> SyncedPosition {
     }
 }
 
-/// Match `positions` to the open library's books and tell the UI what moved.
-/// Blocking: call off the main thread.
-fn apply(app: &AppHandle, positions: &[SyncedPosition]) {
+/// Match `positions`, synced under the user name `user`, to the open
+/// library's books. They move your reading state on, and the UI is told
+/// what moved, unless `user` is a reader of their own (see reading_log.rs):
+/// then it's that user's state in the library they move, which the window
+/// doesn't show. Blocking: call off the main thread.
+fn apply(app: &AppHandle, user: &str, positions: &[SyncedPosition]) {
     let Some(native) = app.state::<AppState>().current().and_then(|l| l.native.clone()) else { return };
-    let applied = native.lock().unwrap_or_else(|e| e.into_inner()).apply_positions(positions);
+    let reader = crate::reading_log::reader_for(app, user);
+    let yours = reader.id == LOCAL_READER;
+    let applied = {
+        let mut library = native.lock().unwrap_or_else(|e| e.into_inner());
+        let who = if yours { Ok(LOCAL_USER) } else { library.user_named(&reader.name) };
+        who.and_then(|who| library.apply_positions(who, positions))
+    };
     match applied {
-        Ok(applied) if !applied.is_empty() => {
+        Ok(applied) if yours && !applied.is_empty() => {
             let moved: Vec<BookReading> =
                 applied.into_iter().map(|a| BookReading { id: a.book, state: a.state }).collect();
             let _ = app.emit(READING_CHANGED_EVENT, moved);
@@ -62,19 +74,25 @@ fn apply(app: &AppHandle, positions: &[SyncedPosition]) {
     }
 }
 
-/// A reader just synced a position (on the server's thread).
-pub fn position_synced(app: &AppHandle, position: &Position) {
-    apply(app, &[synced(position)]);
+/// Someone signed in as `user` just synced a position (on the server's thread).
+pub fn position_synced(app: &AppHandle, user: &str, position: &Position) {
+    apply(app, user, &[synced(position)]);
 }
 
-/// Every stored position against the library just opened. Blocking.
+/// Every stored position against the library just opened, each for whoever
+/// synced it. Blocking.
 pub fn catch_up(app: &AppHandle) {
     let Some(path) = store_path(app).filter(|p| p.is_file()) else { return };
     let entries = SyncStore::open(&path).and_then(|s| s.entries().map_err(|e| e.to_string()));
     match entries {
         Ok(entries) => {
-            let positions: Vec<SyncedPosition> = entries.iter().map(|e| synced(&e.position)).collect();
-            apply(app, &positions);
+            let mut by_user: BTreeMap<&str, Vec<SyncedPosition>> = BTreeMap::new();
+            for e in &entries {
+                by_user.entry(e.username.as_str()).or_default().push(synced(&e.position));
+            }
+            for (user, positions) in by_user {
+                apply(app, user, &positions);
+            }
         }
         Err(e) => eprintln!("reading synced positions: {e}"),
     }

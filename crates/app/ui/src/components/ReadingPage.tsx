@@ -14,9 +14,12 @@ import {
   dayOf,
   duration,
   lastWeek,
+  LOCAL_READER,
   logDays,
+  logReader,
   logReadings,
   logYear,
+  readers,
   readingLog,
   rhythm,
   streaks,
@@ -100,7 +103,9 @@ function when(secs: number): string {
 
 /** The books being read: how far, for how long, and about how long is left. */
 function CurrentlyReading() {
-  const books = createMemo(() => currentlyReading(logReadings(), (id) => progressOf(readingOf().get(id))));
+  // A position synced through the library server is yours: it says nothing of how far someone else is.
+  const synced = (id: number) => (logReader() === LOCAL_READER ? progressOf(readingOf().get(id)) : null);
+  const books = createMemo(() => currentlyReading(logReadings(), synced));
   return (
     <section class={`${card} min-w-0`}>
       <h3 class={cardTitle}>Currently Reading</h3>
@@ -551,19 +556,43 @@ export function ReadingPage() {
   const year = createMemo(() => yearTotals(logDays(), logYear()));
   const days = createMemo(() => logDays().filter((d) => d.day.startsWith(`${logYear()}-`)));
   const books = createMemo(() => yearBooks(logDays(), logYear()));
+  /** Whose log this is, when it isn't yours. */
+  const theirName = () =>
+    logReader() === LOCAL_READER ? undefined : readers().find((r) => r.id === logReader())?.name;
 
   return (
     <Show
       when={logDays().length}
       fallback={
         <div class="m-auto max-w-md px-6 text-center text-sm text-muted">
-          <p class="mb-2 text-fg">No reading recorded yet.</p>
-          <p>
-            Plug in a Kobo, or an e-reader with KOReader or Kobalt on it, and what it recorded is read as it connects.
-            From a tablet or a backup, import KOReader’s <span class="select-text">settings/statistics.sqlite3</span>,
-            Kobalt’s <span class="select-text">kobalt.sqlite</span> or Kobo’s{' '}
-            <span class="select-text">KoboReader.sqlite</span> with Import in the toolbar.
-          </p>
+          <Show
+            when={theirName()}
+            fallback={
+              <>
+                <p class="mb-2 text-fg">No reading recorded yet.</p>
+                <p>
+                  Plug in a Kobo, or an e-reader with KOReader or Kobalt on it, and what it recorded is read as it
+                  connects. From a tablet or a backup, import KOReader’s{' '}
+                  <span class="select-text">settings/statistics.sqlite3</span>, Kobalt’s{' '}
+                  <span class="select-text">kobalt.sqlite</span> or Kobo’s{' '}
+                  <span class="select-text">KoboReader.sqlite</span> with Import in the toolbar.
+                </p>
+              </>
+            }
+          >
+            {(name) => (
+              <>
+                <p class="mb-2 text-fg">Nothing of {name()}’s recorded yet.</p>
+                <p>
+                  It comes when KOReader, signed in to the library server as {name()}, next syncs its reading
+                  statistics. Or bring it from their device by hand: with this page showing {name()}, Import in the
+                  toolbar takes KOReader’s <span class="select-text">settings/statistics.sqlite3</span>, Kobalt’s{' '}
+                  <span class="select-text">kobalt.sqlite</span> or Kobo’s{' '}
+                  <span class="select-text">KoboReader.sqlite</span>.
+                </p>
+              </>
+            )}
+          </Show>
         </div>
       }
     >

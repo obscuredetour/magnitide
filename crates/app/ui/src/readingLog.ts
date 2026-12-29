@@ -3,13 +3,14 @@
 // over every session; the totals here are worked out in the local time zone,
 // so a day is the reader's own day.
 
-import { createEffect, createMemo, createRoot, createSignal, on } from 'solid-js';
+import { batch, createEffect, createMemo, createRoot, createSignal, on } from 'solid-js';
 
 import {
   api,
   errorMessage,
   type LoggedBook,
   onReadingLogChanged,
+  type Reader,
   type ReadingLogData,
   type ReadingSession,
 } from './api';
@@ -19,8 +20,30 @@ import { plural } from './writeback';
 
 const EMPTY: ReadingLogData = { books: [], sessions: [] };
 
-const [log, setLog] = createSignal<ReadingLogData>(EMPTY);
-export { log as readingLog };
+/** You, among the log's readers (`LOCAL_READER` in readlog.rs). */
+export const LOCAL_READER = 1;
+
+/**
+ * The log is kept reader by reader. Yours is what the library's own views
+ * show (a book's reading in its details); the Reading page shows yours too,
+ * unless it's been turned to someone else's, which is then held beside it.
+ */
+const [mine, setMine] = createSignal<ReadingLogData>(EMPTY);
+const [theirs, setTheirs] = createSignal<ReadingLogData>(EMPTY);
+
+/** Everyone the log keeps reading for: you first (see Settings › Library Server). */
+const [readers, setReaders] = createSignal<Reader[]>([]);
+export { readers };
+
+/** Whose reading the Reading page shows. */
+const [logReader, setLogReader] = createSignal(LOCAL_READER);
+export { logReader };
+
+/** The log the Reading page shows. */
+export const readingLog = () => (logReader() === LOCAL_READER ? mine() : theirs());
+
+/** What to call a reader: "You", or the name they sign in with. */
+export const readerLabel = (r: Reader) => (r.id === LOCAL_READER ? 'You' : r.name);
 
 /** The year the Reading page shows. */
 export const [logYear, setLogYear] = createSignal(new Date().getFullYear());
@@ -28,13 +51,35 @@ export const [logYear, setLogYear] = createSignal(new Date().getFullYear());
 let seq = 0;
 
 export async function refreshReadingLog(): Promise<void> {
-  const mine = ++seq;
+  const run = ++seq;
   try {
-    const data = await api.readingLog();
-    if (mine === seq) setLog(data);
+    const everyone = await api.readers();
+    // Someone removed in Settings is no longer there to show.
+    const whose = everyone.some((r) => r.id === logReader()) ? logReader() : LOCAL_READER;
+    const [yours, others] = await Promise.all([
+      api.readingLog(),
+      whose === LOCAL_READER ? EMPTY : api.readingLog(whose),
+    ]);
+    if (run !== seq) return;
+    batch(() => {
+      setReaders(everyone);
+      setLogReader(whose);
+      setMine(yours);
+      setTheirs(others);
+    });
   } catch (err) {
     console.warn('reading log:', errorMessage(err));
   }
+}
+
+/** Turn the Reading page to a reader's log. */
+export function showReader(reader: number): void {
+  batch(() => {
+    setLogReader(reader);
+    // Not the last reader's under this one's name while theirs is fetched.
+    setTheirs(EMPTY);
+  });
+  void refreshReadingLog();
 }
 
 /** Follow the log: fetched when the library changes (its books are matched to it), and as devices bring more. */
@@ -80,59 +125,67 @@ export type LoggedReading = {
   endProgress: number | null;
 };
 
-const derived = createRoot(() =>
-  createMemo(() => {
-    const { books, sessions } = log();
-    const byId = new Map(books.map((b) => [b.id, b]));
-    const totals = new Map<number, BookTotals & { on: Set<string> }>();
-    const days = new Map<string, Map<number, DayEntry>>();
-    const readings = new Map<number, LoggedReading>();
-    for (const s of sessions) {
-      const book = byId.get(s.document);
-      if (!book) continue;
-      // Sessions come oldest first, so the last one seen is the latest.
-      const r = readings.get(book.id) ?? { book, secs: 0, lastAt: 0, device: null, endProgress: null };
-      r.secs += s.activeSecs;
-      if (s.ended >= r.lastAt) {
-        r.lastAt = s.ended;
-        r.device = s.device;
-        r.endProgress = s.endProgress ?? r.endProgress;
-      }
-      readings.set(book.id, r);
-      // A sitting counts for the day it started on, past midnight too.
-      const day = dayOf(s.started);
-      if (book.bookId != null) {
-        const t = totals.get(book.bookId) ?? { secs: 0, days: 0, sessions: 0, lastAt: 0, on: new Set<string>() };
-        t.secs += s.activeSecs;
-        t.sessions += 1;
-        t.lastAt = Math.max(t.lastAt, s.ended);
-        t.on.add(day);
-        t.days = t.on.size;
-        totals.set(book.bookId, t);
-      }
-      const entries = days.get(day) ?? new Map<number, DayEntry>();
-      const e = entries.get(book.id) ?? { book, secs: 0, pages: 0, sessions: 0 };
-      e.secs += s.activeSecs;
-      e.pages += s.pages;
-      e.sessions += 1;
-      entries.set(book.id, e);
-      days.set(day, entries);
+/** A log's totals: by library book, by day, and by book as the log names it. */
+function derive({ books, sessions }: ReadingLogData) {
+  const byId = new Map(books.map((b) => [b.id, b]));
+  const totals = new Map<number, BookTotals & { on: Set<string> }>();
+  const days = new Map<string, Map<number, DayEntry>>();
+  const readings = new Map<number, LoggedReading>();
+  for (const s of sessions) {
+    const book = byId.get(s.document);
+    if (!book) continue;
+    // Sessions come oldest first, so the last one seen is the latest.
+    const r = readings.get(book.id) ?? { book, secs: 0, lastAt: 0, device: null, endProgress: null };
+    r.secs += s.activeSecs;
+    if (s.ended >= r.lastAt) {
+      r.lastAt = s.ended;
+      r.device = s.device;
+      r.endProgress = s.endProgress ?? r.endProgress;
     }
-    const list: Day[] = [...days]
-      .map(([day, entries]) => {
-        const sorted = [...entries.values()].sort((a, b) => b.secs - a.secs);
-        return { day, secs: sorted.reduce((n, e) => n + e.secs, 0), entries: sorted };
-      })
-      .sort((a, b) => (a.day < b.day ? 1 : -1));
-    return { totals: totals as Map<number, BookTotals>, days: list, readings: [...readings.values()] };
-  }),
-);
+    readings.set(book.id, r);
+    // A sitting counts for the day it started on, past midnight too.
+    const day = dayOf(s.started);
+    if (book.bookId != null) {
+      const t = totals.get(book.bookId) ?? { secs: 0, days: 0, sessions: 0, lastAt: 0, on: new Set<string>() };
+      t.secs += s.activeSecs;
+      t.sessions += 1;
+      t.lastAt = Math.max(t.lastAt, s.ended);
+      t.on.add(day);
+      t.days = t.on.size;
+      totals.set(book.bookId, t);
+    }
+    const entries = days.get(day) ?? new Map<number, DayEntry>();
+    const e = entries.get(book.id) ?? { book, secs: 0, pages: 0, sessions: 0 };
+    e.secs += s.activeSecs;
+    e.pages += s.pages;
+    e.sessions += 1;
+    entries.set(book.id, e);
+    days.set(day, entries);
+  }
+  const list: Day[] = [...days]
+    .map(([day, entries]) => {
+      const sorted = [...entries.values()].sort((a, b) => b.secs - a.secs);
+      return { day, secs: sorted.reduce((n, e) => n + e.secs, 0), entries: sorted };
+    })
+    .sort((a, b) => (a.day < b.day ? 1 : -1));
+  return { totals: totals as Map<number, BookTotals>, days: list, readings: [...readings.values()] };
+}
 
-/** Library book id → its reading in the log. */
-export const logTotals = () => derived().totals;
-/** Every day with reading, newest first. */
+const [own, derived] = createRoot(() => {
+  const own = createMemo(() => derive(mine()));
+  // Yours once, while the page shows yours.
+  return [own, createMemo(() => (logReader() === LOCAL_READER ? own() : derive(theirs())))] as const;
+});
+
+/** Library book id → your reading of it in the log. */
+export const logTotals = () => own().totals;
+/** Every day you read on, newest first: for the library's own views. */
+export const ownDays = () => own().days;
+/** Every book your log has, with all its reading: for the library's own views. */
+export const ownReadings = () => own().readings;
+/** Every day with reading in the log the Reading page shows, newest first. */
 export const logDays = () => derived().days;
-/** Every book the log has, with all its reading. */
+/** Every book in the log the Reading page shows, with all its reading. */
 export const logReadings = () => derived().readings;
 
 /** The day `n` days after `day` (before it, if negative). */
@@ -361,12 +414,17 @@ export function bookReading(
   };
 }
 
-/** Pick KOReader's statistics file, Kobalt's database or Kobo's and take it into the log. */
+/**
+ * Pick KOReader's statistics file, Kobalt's database or Kobo's and take it
+ * into the log the Reading page shows: the way in for another reader's
+ * device, since one plugged in is taken to be yours.
+ */
 export async function importStatisticsFile(): Promise<void> {
+  const reader = logReader();
   const path = await api.chooseStatisticsFile();
   if (!path) return;
   try {
-    const r = await api.importReadingStatistics(path);
+    const r = await api.importReadingStatistics(path, reader);
     await refreshReadingLog();
     if (!r.sessions) toast('That file has no reading in it yet.');
     else if (!r.added) toast('Nothing new: the log already has all of it.');

@@ -129,11 +129,11 @@ impl Source for Open {
     fn current(&self) -> Option<Arc<dyn Served>> {
         self.0.state::<AppState>().current().map(|l| l as Arc<dyn Served>)
     }
-    fn position_synced(&self, _user: &str, position: &magnitide_server::kosync::Position) {
-        crate::reading::position_synced(&self.0, position);
+    fn position_synced(&self, user: &str, position: &magnitide_server::kosync::Position) {
+        crate::reading::position_synced(&self.0, user, position);
     }
-    fn statistics_received(&self, _user: &str, file: &Path) {
-        crate::reading_log::statistics_received(&self.0, file);
+    fn statistics_received(&self, user: &str, file: &Path) {
+        crate::reading_log::statistics_received(&self.0, user, file);
     }
 }
 

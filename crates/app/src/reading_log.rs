@@ -7,12 +7,20 @@
 //! installed on. The same files from anywhere else (a tablet, a backup) can
 //! be imported by hand. Sessions are matched to the open library's books
 //! each time the log is asked for, so they follow library switches.
+//!
+//! Reading is one reader's (see `readlog`): yours, unless it's from
+//! someone Settings › Library Server lists as a reader of their own. What
+//! such a reader's KOReader uploads goes to their log, and a file imported
+//! by hand goes to whoever's the Reading page is showing. A device plugged
+//! in is taken to be yours.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use magnitide_core::devices::Scan;
-use magnitide_core::readlog::{self, LogImport, ReadingLog, Session, Source, kobalt, kobo, koreader};
+use magnitide_core::readlog::{
+    self, LOCAL_READER, LogImport, Reader, ReaderId, ReadingLog, Session, Source, kobalt, kobo, koreader,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use ts_rs::TS;
@@ -56,10 +64,29 @@ fn log_path(app: &AppHandle) -> Result<PathBuf, String> {
     app.path().app_data_dir().map(|d| d.join("reading-log.sqlite")).map_err(|e| e.to_string())
 }
 
-/// Read a reader's own record of reading into the log: Kobalt's database,
-/// Kobo's, or else KOReader's statistics file. `device` is where it came
-/// from, when that's a connected e-reader. Blocking.
-fn import_file(app: &AppHandle, file: &Path, device: Option<&Scan>) -> Result<LogImport, String> {
+/// The reader a library server user name's reading belongs to: one listed
+/// under that name, or else you (any name is you until it's someone's).
+/// Blocking.
+pub fn reader_for(app: &AppHandle, user: &str) -> Reader {
+    let local = || Reader { id: LOCAL_READER, name: "local".into() };
+    let Ok(path) = log_path(app) else { return local() };
+    // No log yet: no readers but you, and nothing worth making a log for.
+    if !path.is_file() {
+        return local();
+    }
+    match ReadingLog::open(&path).and_then(|log| log.reader_named(user)) {
+        Ok(found) => found.unwrap_or_else(local),
+        Err(e) => {
+            eprintln!("reading log: whose reading {user:?} signs in for: {e}");
+            local()
+        }
+    }
+}
+
+/// Read a device's own record of reading into `reader`'s log: Kobalt's
+/// database, Kobo's, or else KOReader's statistics file. `device` is where
+/// it came from, when that's a connected e-reader. Blocking.
+fn import_file(app: &AppHandle, reader: ReaderId, file: &Path, device: Option<&Scan>) -> Result<LogImport, String> {
     let root = device.map(|s| s.device.root.as_path());
     let (source, books) = if kobalt::is_database(file) {
         (Source::Kobalt, kobalt::read(file, root))
@@ -71,12 +98,12 @@ fn import_file(app: &AppHandle, file: &Path, device: Option<&Scan>) -> Result<Lo
     let books = readlog::without_unset_clock(books.map_err(|e| e.to_string())?);
     let mut log = ReadingLog::open(&log_path(app)?).map_err(|e| e.to_string())?;
     let name = device.map(|s| s.device.name.as_str());
-    let report = log.import(source, name, &books).map_err(|e| e.to_string())?;
+    let report = log.import(reader, source, name, &books).map_err(|e| e.to_string())?;
     if source == Source::Kobo {
         // How far each book was when it was closed, for the sittings that
         // don't say (Kobalt's too: a device's are taken in before Kobo's).
         // Kobo keeps these only a while, and going without is no failure.
-        if let Err(e) = kobo::marks(file).and_then(|marks| log.mark(&marks)) {
+        if let Err(e) = kobo::marks(file).and_then(|marks| log.mark(reader, &marks)) {
             eprintln!("reading log: {e}");
         }
     }
@@ -88,13 +115,14 @@ fn import_file(app: &AppHandle, file: &Path, device: Option<&Scan>) -> Result<Lo
 }
 
 /// A device was just connected: take in what its reading software recorded
-/// (KOReader's, Kobalt's, Kobo's own: whichever are there). Blocking (on the
-/// device watcher's thread).
+/// (KOReader's, Kobalt's, Kobo's own: whichever are there), as yours: a
+/// device says nothing of whose it is. Blocking (on the device watcher's
+/// thread).
 pub fn device_connected(app: &AppHandle, scan: &Scan) {
     let root = &scan.device.root;
     let files = [koreader::statistics_on(root), kobalt::database_on(root), kobo::database_on(root)];
     for file in files.into_iter().flatten() {
-        if let Err(e) = import_file(app, &file, Some(scan)) {
+        if let Err(e) = import_file(app, LOCAL_READER, &file, Some(scan)) {
             eprintln!("reading {} on {}: {e}", file.display(), scan.device.name);
         }
     }
@@ -106,21 +134,23 @@ pub fn uploads_dir(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_data_dir().ok().map(|d| d.join("koreader-statistics"))
 }
 
-/// KOReader just uploaded its statistics to the library server: take them
-/// in, as from a file picked by hand. Blocking (on the server's thread).
-pub fn statistics_received(app: &AppHandle, file: &Path) {
-    if let Err(e) = import_file(app, file, None) {
+/// KOReader just uploaded its statistics to the library server, signed in
+/// as `user`: take them in, as from a file picked by hand, for whoever
+/// that is. Blocking (on the server's thread).
+pub fn statistics_received(app: &AppHandle, user: &str, file: &Path) {
+    if let Err(e) = import_file(app, reader_for(app, user).id, file, None) {
         eprintln!("reading the statistics KOReader sent ({}): {e}", file.display());
     }
 }
 
-/// The log's books, matched to `lib`'s where there's one, and its sessions.
-fn read(path: &Path, lib: Option<&crate::Loaded>) -> magnitide_core::Result<ReadingLogData> {
+/// `reader`'s books in the log, matched to `lib`'s where there's one, and
+/// their sessions.
+fn read(path: &Path, reader: ReaderId, lib: Option<&crate::Loaded>) -> magnitide_core::Result<ReadingLogData> {
     if !path.is_file() {
         return Ok(ReadingLogData { books: Vec::new(), sessions: Vec::new() });
     }
     let log = ReadingLog::open(path)?;
-    let documents = log.documents()?;
+    let documents = log.documents(reader)?;
     let matched = match lib {
         Some(lib) => {
             let fingerprints = match &lib.native {
@@ -143,27 +173,34 @@ fn read(path: &Path, lib: Option<&crate::Loaded>) -> magnitide_core::Result<Read
             left_secs: d.document.left_secs,
         })
         .collect();
-    Ok(ReadingLogData { books, sessions: log.sessions()? })
+    Ok(ReadingLogData { books, sessions: log.sessions(reader)? })
 }
 
-/// The reading log, its books matched to the open library's.
+/// A reader's reading log (yours, unless `reader` says whose), its books
+/// matched to the open library's.
 #[tauri::command]
-pub async fn reading_log(app: AppHandle, state: State<'_, AppState>) -> CmdResult<ReadingLogData> {
+pub async fn reading_log(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    reader: Option<ReaderId>,
+) -> CmdResult<ReadingLogData> {
     let path = log_path(&app)?;
     let lib = state.current();
-    tauri::async_runtime::spawn_blocking(move || read(&path, lib.as_deref()))
+    tauri::async_runtime::spawn_blocking(move || read(&path, reader.unwrap_or(LOCAL_READER), lib.as_deref()))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
 /// The reading log as a library action reads it (the `reading-log`
-/// capability): its books matched to `lib`'s, and its sessions. Blocking.
+/// capability): your books matched to `lib`'s, and your sessions. Never
+/// another reader's: a plugin signed in to your account elsewhere would
+/// send their reading there as yours. Blocking.
 pub fn load(
     app: &AppHandle,
     lib: Option<&crate::Loaded>,
 ) -> Result<(Vec<magnitide_plugins_wasm::LoggedBook>, Vec<Session>), String> {
-    let data = read(&log_path(app)?, lib).map_err(|e| e.to_string())?;
+    let data = read(&log_path(app)?, LOCAL_READER, lib).map_err(|e| e.to_string())?;
     let books = data
         .books
         .into_iter()
@@ -180,10 +217,66 @@ pub fn load(
 }
 
 /// Import a file picked by hand: KOReader's statistics (`statistics.sqlite3`),
-/// Kobalt's database (`kobalt.sqlite`) or Kobo's (`KoboReader.sqlite`).
+/// Kobalt's database (`kobalt.sqlite`) or Kobo's (`KoboReader.sqlite`), as
+/// yours unless `reader` says whose.
 #[tauri::command]
-pub async fn import_reading_statistics(app: AppHandle, path: String) -> CmdResult<LogImport> {
-    tauri::async_runtime::spawn_blocking(move || import_file(&app, Path::new(&path), None))
-        .await
-        .map_err(|e| e.to_string())?
+pub async fn import_reading_statistics(app: AppHandle, path: String, reader: Option<ReaderId>) -> CmdResult<LogImport> {
+    tauri::async_runtime::spawn_blocking(move || {
+        import_file(&app, reader.unwrap_or(LOCAL_READER), Path::new(&path), None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Everyone the log keeps reading for: you first, then the readers added
+/// in Settings › Library Server.
+#[tauri::command]
+pub async fn readers(app: AppHandle) -> CmdResult<Vec<Reader>> {
+    let path = log_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if !path.is_file() {
+            return Ok(vec![Reader { id: LOCAL_READER, name: "local".into() }]);
+        }
+        ReadingLog::open(&path)?.readers()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e: magnitide_core::Error| e.to_string())
+}
+
+/// Keep the reading of whoever signs in to the library server as `name`
+/// apart from yours, from now on. Returns every reader.
+#[tauri::command]
+pub async fn add_reader(app: AppHandle, name: String) -> CmdResult<Vec<Reader>> {
+    let path = log_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut log = ReadingLog::open(&path)?;
+        log.add_reader(&name)?;
+        log.readers()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e: magnitide_core::Error| match e {
+        // Said as a sentence of its own, without "invalid name:" before it.
+        magnitide_core::Error::InvalidName(why) => {
+            let mut letters = why.chars();
+            letters.next().map_or_else(String::new, |first| format!("{}{}.", first.to_uppercase(), letters.as_str()))
+        }
+        e => e.to_string(),
+    })
+}
+
+/// Forget a reader and their reading log. What they sync from then on is
+/// taken to be yours again. Returns the readers left.
+#[tauri::command]
+pub async fn remove_reader(app: AppHandle, reader: ReaderId) -> CmdResult<Vec<Reader>> {
+    let path = log_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut log = ReadingLog::open(&path)?;
+        log.remove_reader(reader)?;
+        log.readers()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e: magnitide_core::Error| e.to_string())
 }

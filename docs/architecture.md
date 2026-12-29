@@ -240,7 +240,8 @@ one thing it writes is KOReader reading positions, in their own database.
   sync server can be Magnitide. KOReader signs in with its own headers
   (a user name and the MD5 of a password), not Basic auth: with a server
   password, any user name and that password; without one, open. User names
-  only keep people's positions apart. Positions live in
+  keep people's positions apart, and say whose they are (Readers, below).
+  Positions live in
   `reading-positions.sqlite` in the app's data folder, never in a library,
   keyed by user name and KOReader's document fingerprint
   (`core::fingerprint::partial_md5`, checked against KOReader's own value).
@@ -261,12 +262,25 @@ one thing it writes is KOReader reading positions, in their own database.
   differs from the library file's. The `server` crate reports each download
   (`Served::copy_served`) and each saved position (`Source::position_synced`)
   to whoever serves the library; the app matches the position at once, and
-  every stored position again when a library opens. A match moves the local
-  user's `user_books` row on (status, progress, `last_read_at`, `device`)
+  every stored position again when a library opens. A match moves the
+  `user_books` row of whoever synced it (the local user's, unless they're a
+  reader of their own) on (status, progress, `last_read_at`, `device`)
   only when the position is newer than the last one the library saw, so the
   app's own comic reader and several readers don't fight; at 100% the book
   is read. The UI holds reading states beside the catalog (like device
   matches), not in `Book`, so the 25 places that build one are untouched.
+- **Readers**: a user name is the local user's until it's listed as a
+  reader (Settings › Library Server), which keeps a single person's setup
+  as it was whatever name their devices sign in with. The list is the
+  reading log's `readers` table (`core::readlog`): the log is the app's, not
+  a library's, so a reader is known by name, the name a library's `users`
+  row has, with id 1 "local" in both. A reader's statistics uploads go to
+  their own documents and sessions in the log (`documents.reader_id`), and
+  their positions to their own `users` row in the open library, added when
+  first needed (`Library::user_named`). The window shows the local user's
+  reading state; the Reading page can turn to another reader's log. Devices
+  plugged in and plugins' `reading` are the local reader's. Nothing here is
+  an account: one server password, and a name is taken at its word.
 - tiny_http with four worker threads. The address shown comes from the
   network adapters, skipping VPN tunnels and virtual adapters (point-to-point,
   /32, or tunnel-like names): with a VPN up, the default route's address is

@@ -88,6 +88,7 @@ import type { BookReading } from './bindings/BookReading';
 import type { LoggedBook } from './bindings/LoggedBook';
 import type { LogImport } from './bindings/LogImport';
 import type { ReadingLogData } from './bindings/ReadingLogData';
+import type { Reader } from './bindings/Reader';
 import type { Session as ReadingSession } from './bindings/Session';
 import type { BookRow } from './bindings/BookRow';
 import type { AuthorSort } from './bindings/AuthorSort';
@@ -134,6 +135,7 @@ export type {
   LoggedBook,
   LogImport,
   ReadingLogData,
+  Reader,
   ReadingSession,
   ApplyReport,
   InstalledPlugin,
@@ -317,9 +319,16 @@ export const api = {
   /** The reading state of every book that has one (the app's reader, synced e-reader positions). */
   readingStates: () => invoke<BookReading[]>('reading_states'),
   /** The reading log (sessions e-readers recorded), its books matched to the open library's. */
-  readingLog: () => invoke<ReadingLogData>('reading_log'),
-  /** Read KOReader's statistics file, Kobalt's database or Kobo's into the reading log. */
-  importReadingStatistics: (path: string) => invoke<LogImport>('import_reading_statistics', { path }),
+  readingLog: (reader?: number) => invoke<ReadingLogData>('reading_log', { reader: reader ?? null }),
+  /** Read KOReader's statistics file, Kobalt's database or Kobo's into the reading log (yours, or `reader`'s). */
+  importReadingStatistics: (path: string, reader?: number) =>
+    invoke<LogImport>('import_reading_statistics', { path, reader: reader ?? null }),
+  /** Everyone the log keeps reading for: you first, then the readers added in Settings › Library Server. */
+  readers: () => invoke<Reader[]>('readers'),
+  /** Keep the reading of whoever signs in to the library server as `name` apart from yours. Returns every reader. */
+  addReader: (name: string) => invoke<Reader[]>('add_reader', { name }),
+  /** Forget a reader and their reading log. Returns the readers left. */
+  removeReader: (reader: number) => invoke<Reader[]>('remove_reader', { reader }),
   /** A reader's own record: statistics.sqlite3 (KOReader), kobalt.sqlite or KoboReader.sqlite; null when cancelled. */
   async chooseStatisticsFile(): Promise<string | null> {
     const picked = await open({

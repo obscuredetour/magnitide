@@ -16,7 +16,7 @@ use crate::archive::{NEEDS_RAR_TOOL, RarTool, is_rar};
 use crate::convert::TempDir;
 use crate::convert::cbz::collect;
 use crate::error::Result;
-use crate::library::{BookId, LOCAL_USER, Library, now};
+use crate::library::{BookId, LOCAL_USER, Library, UserId, now};
 use crate::metadata::comic::{is_page, natural_cmp};
 
 /// A page bigger than this isn't a page anyone means to read.
@@ -141,12 +141,18 @@ pub struct ReadingState {
 }
 
 impl Library {
+    /// Where you are in a book: the local user's reading state.
     pub fn reading_state(&self, id: BookId) -> Result<ReadingState> {
+        self.reading_state_of(LOCAL_USER, id)
+    }
+
+    /// Where `user` is in a book.
+    pub fn reading_state_of(&self, user: UserId, id: BookId) -> Result<ReadingState> {
         let row: Option<ReadingState> = self
             .conn
             .query_row(
                 "SELECT status, progress, last_read_at, device FROM user_books WHERE user_id = ? AND book_id = ?",
-                params![LOCAL_USER, id],
+                params![user, id],
                 |r| {
                     Ok(ReadingState {
                         status: r.get(0)?,

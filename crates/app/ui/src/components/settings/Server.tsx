@@ -1,7 +1,9 @@
-import { createResource, createSignal, Show } from 'solid-js';
+import { createResource, createSignal, For, Show } from 'solid-js';
 import TriangleAlert from 'lucide-solid/icons/triangle-alert';
 
-import { api, errorMessage, type BackgroundStatus, type ServerStatus } from '../../api';
+import { api, errorMessage, type BackgroundStatus, type Reader, type ServerStatus } from '../../api';
+import { confirm } from '../../confirm';
+import { LOCAL_READER, readers, refreshReadingLog } from '../../readingLog';
 import { toast } from '../../toast';
 import { button, Callout, Group, Heading, help, Row, Toggle } from './parts';
 
@@ -65,6 +67,100 @@ function BackgroundSettings() {
         </Group>
       )}
     </Show>
+  );
+}
+
+/**
+ * Whose reading is kept apart from yours: the user names other people sign
+ * in to the server with. Any other name is you (see reading_log.rs).
+ */
+function ReadersSettings() {
+  const [name, setName] = createSignal('');
+  const [busy, setBusy] = createSignal(false);
+  const others = () => readers().filter((r) => r.id !== LOCAL_READER);
+
+  const change = async (make: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await make();
+      await refreshReadingLog();
+    } catch (err) {
+      toast(errorMessage(err), { error: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const add = () => {
+    const wanted = name().trim();
+    if (!wanted || busy()) return;
+    void change(async () => {
+      await api.addReader(wanted);
+      setName('');
+    });
+  };
+
+  const remove = async (reader: Reader) => {
+    const ok = await confirm({
+      title: `Remove ${reader.name}?`,
+      message: () => (
+        <p>
+          Magnitide forgets {reader.name}’s reading log. Anything signed in as {reader.name} afterwards counts as yours
+          again, as it did before.
+        </p>
+      ),
+      confirm: 'Remove Reader',
+      danger: true,
+    });
+    if (ok) void change(() => api.removeReader(reader.id));
+  };
+
+  return (
+    <Group
+      title="Readers"
+      description={
+        <>
+          <p>
+            Whoever signs in is taken to be you, whatever user name they use: their positions move how far you are in a
+            book, and their reading statistics join your reading log.
+          </p>
+          <p>
+            Add the user name someone else signs in with on their e-reader, and from then on their reading is kept apart
+            from yours, with a log of its own to turn to on the Reading page.
+          </p>
+        </>
+      }
+    >
+      <For each={others()}>
+        {(reader) => (
+          <Row label={reader.name}>
+            <button class={button} disabled={busy()} onClick={() => void remove(reader)}>
+              Remove
+            </button>
+          </Row>
+        )}
+      </For>
+      <Row
+        label="Add a reader"
+        description="The user name they use for KOReader’s progress sync and for its cloud storage."
+      >
+        <input
+          type="text"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck={false}
+          aria-label="The reader’s user name"
+          placeholder="User name"
+          class="h-7 w-44 rounded-control border border-line bg-field px-2 text-xs outline-none focus:border-focus"
+          value={name()}
+          onInput={(e) => setName(e.currentTarget.value)}
+          onKeyDown={(e) => e.key === 'Enter' && add()}
+        />
+        <button class={button} disabled={!name().trim() || busy()} onClick={add}>
+          Add
+        </button>
+      </Row>
+    </Group>
   );
 }
 
@@ -189,6 +285,7 @@ export function ServerSettings() {
                 </Show>
               </Row>
             </Group>
+            <ReadersSettings />
             <BackgroundSettings />
             <Show when={s().running && s().url}>
               {(url) => (
@@ -240,8 +337,9 @@ export function ServerSettings() {
                             <span class="font-mono break-all select-all">{url().replace(/\/$/, '')}</span>. Then Log in
                             with any user name and{' '}
                             {s().hasPassword ? 'the password above' : 'any password (set one above to keep others out)'}
-                            . Each user name has its own reading positions. A position in a book sent to a device or
-                            downloaded from here shows in the library as how far you are.
+                            . Positions are kept by user name, and they’re yours unless the name is one of the readers
+                            above. A position in a book sent to a device or downloaded from here shows in the library as
+                            how far you are.
                           </dd>
                         </div>
                         <div>
