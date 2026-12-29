@@ -26,6 +26,11 @@ _**This wouldn't exist without [calibre](https://github.com/kovidgoyal/calibre) 
   best, converted from EPUB to KEPUB or AZW3, or from old MOBI and AZW3 files to EPUB, natively (calibre is only a
   fallback). Shelves become collections on a Kobo, for Kobo's own app and KOReader alike, and books on a Kindle
   keep their covers.
+- **Reading.** A page of its own for what you've read: what you're in the middle of, how far along and about how
+  long is left, days read in a row, a year at a square a day, each day's books and time, and the year's standouts.
+  The log is read from your e-reader as it's plugged in, whichever software did the reading: KOReader's statistics,
+  Kobalt's sessions, or Kobo's own. A book's details show its own reading: its time, the days it was read on, a bar
+  a day, and about how long is left.
 - **On your network.** An optional library server with an OPDS catalogue for reading apps, a simple page for
   e-reader browsers, and KOReader progress sync: positions synced from a book sent to a device or downloaded
   from the server show in the library as how far you are, and KOReader's reading statistics sync to it over
@@ -196,8 +201,10 @@ Releasing a version (the tag, the release workflow, macOS signing, the AUR packa
 ## Roadmap
 
 What's done and what's next, item by item: [docs/roadmap.md](docs/roadmap.md). Open as of this version: MTP devices,
-Find Duplicates, export to a calibre library, reading positions in the app, a headless server with accounts and Kobo
-sync (and plugins answering by policy there), and a public home for the plugin SDK.
+Find Duplicates, export to a calibre library, highlights and notes, read status and finished dates, an EPUB reader in
+the app, shelves that fill themselves, a watched folder, translations, a headless server with accounts and Kobo sync
+(and plugins answering by policy there), a client mode that connects to a library on another computer, a Hardcover
+plugin, and a public home for the plugin SDK.
 
 ## Why
 
