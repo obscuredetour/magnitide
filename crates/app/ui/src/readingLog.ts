@@ -531,6 +531,13 @@ export function bookHighlights(books: LoggedBook[], all: Highlight[], bookId: nu
 export const highlightsOf = (bookId: number) => bookHighlights(mine().books, marked(), bookId);
 
 /**
+ * A passage as it's shown: an e-reader hands over a stretch of several
+ * paragraphs with the empty lines of the page between them, sometimes two
+ * or three deep, and one is enough.
+ */
+export const passageText = (text: string) => text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+
+/**
  * A book's highlights as Markdown, to paste into notes: its title and
  * authors, then each passage as a quotation under its chapter's heading,
  * with what was written about it beneath.
@@ -544,7 +551,13 @@ export function highlightsMarkdown(title: string, authors: string[], highlights:
       chapter = h.chapter;
       lines.push('', `## ${chapter}`);
     }
-    if (h.text) lines.push('', ...h.text.split('\n').map((line) => `> ${line}`.trimEnd()));
+    if (h.text)
+      lines.push(
+        '',
+        ...passageText(h.text)
+          .split('\n')
+          .map((line) => `> ${line}`.trimEnd()),
+      );
     if (h.note) lines.push('', h.note);
   }
   return `${lines.join('\n')}\n`;
