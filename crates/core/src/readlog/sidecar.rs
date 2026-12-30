@@ -1,24 +1,25 @@
-//! Where KOReader says a book stands: reading, finished or on hold, and
-//! since when.
+//! Where KOReader says a book stands (reading, finished or on hold, and
+//! since when), and the passages marked in it.
 //!
-//! KOReader keeps that with the book's own settings, not in its statistics:
+//! KOReader keeps both with the book's own settings, not in its statistics:
 //! a file `metadata.<format>.lua` in a folder named after the book with
 //! `.sdr` at its end. The folder is beside the book unless KOReader was told
 //! to keep them together in its own (`docsettings`, under the book's path,
 //! or `hashdocsettings`, under the book's fingerprint). The file is a Lua
 //! table ([`super::lua`]), and what's read of it is its `summary` (the
-//! status, and the day it was last changed), the book's fingerprint and its
-//! title.
+//! status, and the day it was last changed), its `annotations` (the
+//! highlights and notes), the book's fingerprint, its title and its authors.
 //!
 //! Only a device that's plugged in has these: KOReader syncs its statistics
 //! and its positions over Wi-Fi, but not a book's settings.
 
 use std::path::{Path, PathBuf};
 
-use chrono::{Local, NaiveDate, TimeZone};
+use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
 
+use super::highlights::NewHighlight;
 use super::lua::{self, Value};
-use super::{EARLIEST, ReadStatus, Standing};
+use super::{Document, EARLIEST, ReadStatus, Standing};
 use crate::fingerprint::partial_md5;
 
 /// Where KOReader is installed on the devices it runs on, relative to the
@@ -35,18 +36,73 @@ const DEEPEST: usize = 8;
 /// too, but not this many.
 const BIGGEST: u64 = 16 * 1024 * 1024;
 
-/// Where the books on the device mounted at `root` stand, for every one
-/// KOReader has said so of.
-pub fn on_device(root: &Path) -> Vec<Standing> {
+/// What KOReader keeps of one book in the file beside it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Kept {
+    /// The book, as the file names it: by its fingerprint, title and authors.
+    pub document: Document,
+    /// Where it stands, if KOReader was told, and for a finished book when.
+    pub stands: Option<(ReadStatus, Option<i64>)>,
+    /// The passages marked in it, in the file's order.
+    pub highlights: Vec<NewHighlight>,
+}
+
+impl Kept {
+    /// Where the book stands, for [`super::ReadingLog::note`].
+    pub fn standing(&self) -> Option<Standing> {
+        let (status, finished) = self.stands?;
+        Some(Standing {
+            fingerprint: self.document.fingerprint.clone(),
+            title: self.document.title.clone(),
+            status,
+            finished,
+        })
+    }
+}
+
+/// What KOReader keeps of the books on the device mounted at `root`: every
+/// one it says where it stands of, or has highlights in.
+pub fn on_device(root: &Path) -> Vec<Kept> {
     files_on(root).iter().filter_map(|file| read(file)).collect()
 }
 
-/// Where the book whose settings are in `file` stands, if it says.
-pub fn read(file: &Path) -> Option<Standing> {
+/// What the settings in `file` say of their book, if anything of this.
+pub fn read(file: &Path) -> Option<Kept> {
     if std::fs::metadata(file).ok()?.len() > BIGGEST {
         return None;
     }
     let table = lua::parse(&std::fs::read(file).ok()?)?;
+    let stands = stands(&table);
+    let highlights = highlights(&table);
+    if stands.is_none() && highlights.is_empty() {
+        return None;
+    }
+    let of = |of: &str, name: &str| table.get(of).and_then(|t| text(t, name));
+    let title = of("doc_props", "title").or_else(|| of("stats", "title")).unwrap_or_default().to_owned();
+    // Several authors are one to a line.
+    let authors = of("doc_props", "authors")
+        .or_else(|| of("stats", "authors"))
+        .map(|a| a.lines().map(|a| a.trim().to_owned()).filter(|a| !a.is_empty()).collect())
+        .unwrap_or_default();
+    let fingerprint = table
+        .get("partial_md5_checksum")
+        .and_then(Value::as_str)
+        .map(|f| f.trim().to_ascii_lowercase())
+        .filter(|f| is_fingerprint(f))
+        .or_else(|| fingerprint_beside(file));
+    if fingerprint.is_none() && title.is_empty() {
+        return None;
+    }
+    Some(Kept { document: Document::named(fingerprint, title, authors), stands, highlights })
+}
+
+/// The words called `name` in a table, if it has any.
+fn text<'a>(table: &'a Value, name: &str) -> Option<&'a str> {
+    table.get(name).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Where the book stands, and for a finished one when, if its settings say.
+fn stands(table: &Value) -> Option<(ReadStatus, Option<i64>)> {
     let summary = table.get("summary")?;
     let status = match summary.get("status").and_then(Value::as_str)? {
         "reading" => ReadStatus::Reading,
@@ -57,29 +113,83 @@ pub fn read(file: &Path) -> Option<Standing> {
     };
     // The day the status was last set, which for a finished book is the
     // day it was finished: a day without a time, taken as its middle.
-    let finished = summary
-        .get("modified")
-        .and_then(Value::as_str)
+    let finished = text(summary, "modified")
         .filter(|_| status == ReadStatus::Finished)
-        .and_then(|day| NaiveDate::parse_from_str(day.trim(), "%Y-%m-%d").ok())
+        .and_then(|day| NaiveDate::parse_from_str(day, "%Y-%m-%d").ok())
         .and_then(|day| day.and_hms_opt(12, 0, 0))
-        .and_then(|noon| Local.from_local_datetime(&noon).earliest())
-        .map(|at| at.timestamp())
+        .and_then(here)
         .filter(|&at| at >= EARLIEST);
-    let text = |of: &str, name: &str| {
-        table.get(of).and_then(|t| t.get(name)).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    Some((status, finished))
+}
+
+/// A time on the device's clock (which says nothing of where it is, so
+/// taken to be here), in seconds since the epoch.
+fn here(time: NaiveDateTime) -> Option<i64> {
+    Local.from_local_datetime(&time).earliest().map(|at| at.timestamp())
+}
+
+/// The passages marked in a book, from its settings.
+///
+/// KOReader lists them as `annotations`: each with the passage (`text`),
+/// what was written about it (`note`), its chapter, its page out of the
+/// book's (`pageno` of `doc_pages`), and when it was made and changed, on
+/// the device's clock. A page that was only bookmarked is in the list too,
+/// and has no passage: nothing from one place (`pos0`) to another. It gives
+/// them no names, so when one was made stands for one.
+///
+/// Before 2024 they were among its `bookmarks`, the `highlighted` ones,
+/// where the passage is `notes` and `text` is what the bookmark is called:
+/// the note written on it, or a name KOReader made up with the time in it.
+/// A book not opened since still has them so.
+fn highlights(table: &Value) -> Vec<NewHighlight> {
+    let pages = table.get("doc_pages").and_then(Value::as_number).filter(|&p| p >= 1.0);
+    let through = |page: Option<&Value>| {
+        let page = page.and_then(Value::as_number)?;
+        Some((page / pages?).clamp(0.0, 1.0))
     };
-    let title = text("doc_props", "title").or_else(|| text("stats", "title")).unwrap_or_default().to_owned();
-    let fingerprint = table
-        .get("partial_md5_checksum")
-        .and_then(Value::as_str)
-        .map(|f| f.trim().to_ascii_lowercase())
-        .filter(|f| is_fingerprint(f))
-        .or_else(|| fingerprint_beside(file));
-    if fingerprint.is_none() && title.is_empty() {
-        return None;
+    let when = |of: &Value, name: &str| {
+        let time = NaiveDateTime::parse_from_str(text(of, name)?, "%Y-%m-%d %H:%M:%S").ok()?;
+        here(time).filter(|&at| at >= EARLIEST)
+    };
+    let mut out: Vec<NewHighlight> = Vec::new();
+    let mut add = |made_at: &str, of: &Value, passage: Option<&str>, note: Option<&str>, page: Option<&Value>| {
+        if passage.is_none() && note.is_none() {
+            return;
+        }
+        // Two made in the same second are still two.
+        let same = out.iter().filter(|h| h.id.split('#').next() == Some(made_at)).count();
+        let made = when(of, "datetime");
+        out.push(NewHighlight {
+            id: if same == 0 { made_at.to_owned() } else { format!("{made_at}#{same}") },
+            text: passage.unwrap_or_default().to_owned(),
+            note: note.map(str::to_owned),
+            chapter: text(of, "chapter").map(str::to_owned),
+            position: through(page),
+            made,
+            changed: when(of, "datetime_updated").filter(|&at| Some(at) != made),
+        });
+    };
+    if let Some(annotations) = table.get("annotations") {
+        for a in annotations.items() {
+            let Some(made_at) = text(a, "datetime") else { continue };
+            if a.get("pos0").is_none() && a.get("drawer").is_none() {
+                continue;
+            }
+            add(made_at, a, text(a, "text"), text(a, "note"), a.get("pageno"));
+        }
+    } else if let Some(bookmarks) = table.get("bookmarks") {
+        for b in bookmarks.items() {
+            let Some(made_at) = text(b, "datetime") else { continue };
+            if b.get("highlighted") != Some(&Value::Bool(true)) {
+                continue;
+            }
+            let passage = text(b, "notes");
+            let note = text(b, "text").filter(|t| !t.contains(made_at) && Some(*t) != passage);
+            // A page's number in a book with fixed pages; elsewhere, a place in its text.
+            add(made_at, b, passage, note, b.get("page"));
+        }
     }
-    Some(Standing { fingerprint, title, status, finished })
+    out
 }
 
 fn is_fingerprint(s: &str) -> bool {
@@ -175,7 +285,7 @@ mod tests {
         let file = tmp.path().join("Dune.sdr/metadata.epub.lua");
         write(&file, &settings(Some(DUNE), "Dune", "complete", "2026-12-20"));
         assert_eq!(
-            read(&file),
+            read(&file).and_then(|kept| kept.standing()),
             Some(Standing {
                 fingerprint: Some(DUNE.into()),
                 title: "Dune".into(),
@@ -191,8 +301,7 @@ mod tests {
         let file = tmp.path().join("Dune.sdr/metadata.epub.lua");
         for (theirs, ours) in [("reading", ReadStatus::Reading), ("abandoned", ReadStatus::OnHold)] {
             write(&file, &settings(Some(DUNE), "Dune", theirs, "2026-12-20"));
-            let standing = read(&file).unwrap();
-            assert_eq!((standing.status, standing.finished), (ours, None));
+            assert_eq!(read(&file).unwrap().stands, Some((ours, None)));
         }
         // A status this doesn't know, and a book KOReader was never told anything of.
         write(&file, &settings(Some(DUNE), "Dune", "shelved", "2026-12-20"));
@@ -210,17 +319,219 @@ mod tests {
         write(&book, "the book itself");
         let file = tmp.path().join("Herbert/Dune.sdr/metadata.epub.lua");
         write(&file, &settings(None, "Dune", "complete", "2026-12-20"));
-        assert_eq!(read(&file).unwrap().fingerprint, Some(partial_md5(&book).unwrap()));
+        assert_eq!(read(&file).unwrap().document.fingerprint, Some(partial_md5(&book).unwrap()));
 
         // Filed by fingerprint, the folder says.
         let filed = tmp.path().join(format!("hashdocsettings/01/{DUNE}.sdr/metadata.epub.lua"));
         write(&filed, &settings(None, "Dune", "complete", "2026-12-20"));
-        assert_eq!(read(&filed).unwrap().fingerprint.as_deref(), Some(DUNE));
+        assert_eq!(read(&filed).unwrap().document.fingerprint.as_deref(), Some(DUNE));
 
         // Neither: its title is what there is.
         std::fs::remove_file(&book).unwrap();
-        let standing = read(&file).unwrap();
-        assert_eq!((standing.fingerprint, standing.title.as_str()), (None, "Dune"));
+        let book = read(&file).unwrap().document;
+        assert_eq!(
+            (book.fingerprint, book.title.as_str(), book.authors),
+            (None, "Dune", vec!["Frank Herbert".to_owned()])
+        );
+    }
+
+    /// A time on this computer's clock, as seconds since the epoch.
+    fn at(day: u32, hour: u32, minute: u32) -> Option<i64> {
+        Some(Local.with_ymd_and_hms(2026, 12, day, hour, minute, 0).unwrap().timestamp())
+    }
+
+    #[test]
+    fn a_books_highlights_and_notes_are_read_from_its_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("Dune.sdr/metadata.epub.lua");
+        // A highlight with a note, a page only bookmarked, a highlight, two made
+        // in the same second, a note on no words, and one with nothing to it.
+        write(
+            &file,
+            r#"return {
+    ["annotations"] = {
+        [1] = {
+            ["chapter"] = "Book One: Dune",
+            ["color"] = "yellow",
+            ["datetime"] = "2026-12-20 21:03:00",
+            ["datetime_updated"] = "2026-12-21 08:00:00",
+            ["drawer"] = "lighten",
+            ["note"] = "the litany",
+            ["page"] = "/body/DocFragment[5]/body/p[3]/text().0",
+            ["pageno"] = 153,
+            ["pos0"] = "/body/DocFragment[5]/body/p[3]/text().0",
+            ["pos1"] = "/body/DocFragment[5]/body/p[3]/text().24",
+            ["text"] = "Fear is the mind-killer.",
+        },
+        [2] = {
+            ["chapter"] = "Book One: Dune",
+            ["datetime"] = "2026-12-20 21:10:00",
+            ["page"] = "/body/DocFragment[5]/body/p[9]/text().0",
+            ["pageno"] = 160,
+            ["text"] = "in Book One: Dune",
+        },
+        [3] = {
+            ["chapter"] = "Book Two: Muad'Dib",
+            ["datetime"] = "2026-12-22 07:30:00",
+            ["drawer"] = "underscore",
+            ["pageno"] = 459,
+            ["pos0"] = {
+                ["page"] = 459,
+                ["x"] = 10.5,
+                ["y"] = 20,
+            },
+            ["pos1"] = {
+                ["page"] = 459,
+                ["x"] = 90,
+                ["y"] = 24,
+            },
+            ["text"] = "The spice\nmust flow.",
+        },
+        [4] = {
+            ["datetime"] = "2026-12-22 07:30:00",
+            ["drawer"] = "lighten",
+            ["pageno"] = 9000,
+            ["pos0"] = "a",
+            ["pos1"] = "b",
+            ["text"] = "the same second",
+        },
+        [5] = {
+            ["datetime"] = "2026-12-22 07:31:00",
+            ["drawer"] = "lighten",
+            ["note"] = "a note on a picture",
+            ["pos0"] = "a",
+            ["pos1"] = "b",
+        },
+        [6] = {
+            ["datetime"] = "2026-12-22 07:32:00",
+            ["drawer"] = "lighten",
+            ["pos0"] = "a",
+            ["pos1"] = "b",
+            ["text"] = "  ",
+        },
+    },
+    ["doc_pages"] = 612,
+    ["doc_props"] = {
+        ["authors"] = "Frank Herbert\nBrian Herbert",
+        ["title"] = "Dune",
+    },
+    ["partial_md5_checksum"] = "0123456789abcdef0123456789abcdef",
+}
+"#,
+        );
+        let kept = read(&file).unwrap();
+        // Nothing said of where it stands: it's read for its highlights alone.
+        assert_eq!((kept.stands, kept.standing()), (None, None));
+        assert_eq!(
+            kept.document,
+            Document::named(Some(DUNE.into()), "Dune".into(), vec!["Frank Herbert".into(), "Brian Herbert".into()])
+        );
+        let marked = |id: &str, text: &str, chapter: Option<&str>, position, made| NewHighlight {
+            id: id.into(),
+            text: text.into(),
+            note: None,
+            chapter: chapter.map(str::to_owned),
+            position,
+            made,
+            changed: None,
+        };
+        assert_eq!(
+            kept.highlights,
+            [
+                NewHighlight {
+                    note: Some("the litany".into()),
+                    changed: at(21, 8, 0),
+                    ..marked(
+                        "2026-12-20 21:03:00",
+                        "Fear is the mind-killer.",
+                        Some("Book One: Dune"),
+                        Some(0.25),
+                        at(20, 21, 3)
+                    )
+                },
+                marked(
+                    "2026-12-22 07:30:00",
+                    "The spice\nmust flow.",
+                    Some("Book Two: Muad'Dib"),
+                    Some(0.75),
+                    at(22, 7, 30)
+                ),
+                // A page past the book's end is at its end.
+                marked("2026-12-22 07:30:00#1", "the same second", None, Some(1.0), at(22, 7, 30)),
+                NewHighlight {
+                    note: Some("a note on a picture".into()),
+                    ..marked("2026-12-22 07:31:00", "", None, None, at(22, 7, 31))
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn highlights_kept_the_way_koreader_used_to_are_read_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("Dune.sdr/metadata.epub.lua");
+        // The first has the name KOReader gave it; the second, a note written
+        // in its place; the third is a page bookmarked.
+        write(
+            &file,
+            r#"return {
+    ["bookmarks"] = {
+        [1] = {
+            ["chapter"] = "Book One: Dune",
+            ["datetime"] = "2023-12-20 21:03:00",
+            ["highlighted"] = true,
+            ["notes"] = "Fear is the mind-killer.",
+            ["page"] = "/body/DocFragment[5]/body/p[3]/text().0",
+            ["pos0"] = "/body/DocFragment[5]/body/p[3]/text().0",
+            ["pos1"] = "/body/DocFragment[5]/body/p[3]/text().24",
+            ["text"] = "Page 153 Fear is the mind-killer. @ 2023-12-20 21:03:00",
+        },
+        [2] = {
+            ["datetime"] = "2023-12-21 09:00:00",
+            ["highlighted"] = true,
+            ["notes"] = "The spice must flow.",
+            ["page"] = 306,
+            ["text"] = "said twice",
+        },
+        [3] = {
+            ["datetime"] = "2023-12-21 09:05:00",
+            ["notes"] = "in Book One: Dune",
+            ["page"] = 310,
+        },
+    },
+    ["doc_pages"] = 612,
+    ["doc_props"] = {
+        ["title"] = "Dune",
+    },
+    ["highlight"] = {
+        [153] = {
+            [1] = {
+                ["datetime"] = "2023-12-20 21:03:00",
+                ["text"] = "Fear is the mind-killer.",
+            },
+        },
+    },
+    ["summary"] = {
+        ["modified"] = "2023-12-25",
+        ["status"] = "complete",
+    },
+}
+"#,
+        );
+        let kept = read(&file).unwrap();
+        assert_eq!(kept.stands.map(|(status, _)| status), Some(ReadStatus::Finished));
+        let told: Vec<_> = kept
+            .highlights
+            .iter()
+            .map(|h| (h.text.as_str(), h.note.as_deref(), h.chapter.as_deref(), h.position))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("Fear is the mind-killer.", None, Some("Book One: Dune"), None),
+                ("The spice must flow.", Some("said twice"), None, Some(0.5)),
+            ]
+        );
     }
 
     #[test]
@@ -251,7 +562,8 @@ mod tests {
         write(&root.join("documents/Emma.sdr/Emma.azw3f"), "a Kindle's");
         write(&root.join(".Trashes/Old.sdr/metadata.epub.lua"), &settings(Some(DUNE), "Old", "complete", "2026-01-01"));
 
-        let mut found: Vec<(String, ReadStatus)> = on_device(root).into_iter().map(|s| (s.title, s.status)).collect();
+        let mut found: Vec<(String, ReadStatus)> =
+            on_device(root).iter().filter_map(Kept::standing).map(|s| (s.title, s.status)).collect();
         found.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
             found,

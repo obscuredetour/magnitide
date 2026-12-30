@@ -28,7 +28,8 @@
 //! Beside its sittings a book has where its reader says it stands
 //! ([`ReadStatus`]) and when it was last finished, from the readers that
 //! say: Kobo's software keeps both with the book, and KOReader in a file
-//! beside each book ([`sidecar`]), not in its statistics.
+//! beside each book ([`sidecar`]), not in its statistics. And the passages
+//! its reader marked in it, with what they wrote about them ([`highlights`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -40,6 +41,7 @@ use serde::Serialize;
 
 use crate::error::Result;
 
+pub mod highlights;
 pub mod kobalt;
 pub mod kobo;
 pub mod koreader;
@@ -48,7 +50,7 @@ mod position;
 pub mod sidecar;
 
 /// The store's schema version (`PRAGMA user_version`).
-const SCHEMA: i64 = 6;
+const SCHEMA: i64 = 7;
 
 pub type ReaderId = i64;
 
@@ -415,6 +417,33 @@ impl ReadingLog {
                  -- When whoever read it says they finished it (in Magnitide), likewise.
                  ALTER TABLE documents ADD COLUMN said_finished INTEGER;
                  PRAGMA user_version = 6;
+                 COMMIT;",
+            )?;
+        }
+        if version < 7 {
+            // The passages marked in a book and what was written about them
+            // (see `highlights`).
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE highlights (
+                     id          INTEGER PRIMARY KEY,
+                     document_id INTEGER NOT NULL REFERENCES documents (id) ON DELETE CASCADE,
+                     source      TEXT NOT NULL,
+                     -- The reader's own name for it, or what stands for one.
+                     external_id TEXT NOT NULL,
+                     device      TEXT,
+                     -- The passage marked; '' for a note on its own.
+                     text        TEXT NOT NULL,
+                     note        TEXT,
+                     chapter     TEXT,
+                     -- Where in the book it is, 0 to 1, to put a book's in order by.
+                     position    REAL,
+                     -- Seconds since the epoch; when it was made isn't always known.
+                     made        INTEGER,
+                     changed     INTEGER
+                 ) STRICT;
+                 CREATE UNIQUE INDEX highlights_external ON highlights (document_id, source, external_id);
+                 PRAGMA user_version = 7;
                  COMMIT;",
             )?;
         }
@@ -1030,6 +1059,7 @@ mod tests {
              ALTER TABLE documents DROP COLUMN status; ALTER TABLE documents DROP COLUMN finished;
              ALTER TABLE documents DROP COLUMN said_finished;
              DROP INDEX documents_reader; ALTER TABLE documents DROP COLUMN reader_id; DROP TABLE readers;
+             DROP TABLE highlights;
              CREATE INDEX documents_fingerprint ON documents (fingerprint);
              PRAGMA user_version = 1;",
         )

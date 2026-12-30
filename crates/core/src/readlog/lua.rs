@@ -34,6 +34,22 @@ impl Value {
             _ => None,
         }
     }
+
+    pub(crate) fn as_number(&self) -> Option<f64> {
+        match self {
+            Value::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// What a table holds, in the file's order (nothing, for anything else).
+    pub(crate) fn items(&self) -> impl Iterator<Item = &Value> {
+        let entries = match self {
+            Value::Table(entries) => entries.as_slice(),
+            _ => &[],
+        };
+        entries.iter().map(|(_, value)| value)
+    }
 }
 
 /// Tables inside tables, at most: KOReader's own go a handful deep.

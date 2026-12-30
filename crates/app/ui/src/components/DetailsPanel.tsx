@@ -14,6 +14,7 @@ import { languageName } from '../languages';
 import { toast } from '../toast';
 import { devices, onDevice } from '../devices';
 import { percent, progressOf, readingOf, readingWhere } from '../reading';
+import { BookHighlights } from './BookHighlights';
 import { BookReading } from './BookReading';
 import { addFromDevice, removeFormat, removeFromDevice, sendToDevice } from '../transfer';
 import { writeBookFiles } from '../writeback';
@@ -567,6 +568,9 @@ function Details(props: { book: BookDetails }) {
             <CustomValues items={b().custom.filter((c) => !inComicGroup(c.key))} />
           </section>
         </Show>
+
+        {/* The passages marked in it on an e-reader, from the reading log. */}
+        <BookHighlights id={b().id} title={b().title} authors={b().authors} class={section} labelClass={sectionLabel} />
 
         <section class={section}>
           <h3 class={sectionLabel}>Description</h3>

@@ -86,6 +86,7 @@ import type { OpenedComic } from './bindings/OpenedComic';
 import type { ReadingState } from './bindings/ReadingState';
 import type { BookReading } from './bindings/BookReading';
 import type { LoggedBook } from './bindings/LoggedBook';
+import type { Highlight } from './bindings/Highlight';
 import type { LogImport } from './bindings/LogImport';
 import type { ReadingLogData } from './bindings/ReadingLogData';
 import type { Reader } from './bindings/Reader';
@@ -134,6 +135,7 @@ export type {
   ReadingState,
   BookReading,
   LoggedBook,
+  Highlight,
   LogImport,
   ReadingLogData,
   Reader,
@@ -327,6 +329,8 @@ export const api = {
     invoke<LogImport>('import_reading_statistics', { path, reader: reader ?? null }),
   /** Say a logged book was finished at `at` (seconds since the epoch), whatever its e-reader says; null takes it back. */
   sayFinished: (document: number, at: number | null) => invoke<void>('say_finished', { document, at }),
+  /** The passages marked in a reader's logged books (yours, or `reader`'s), each book's in the order they come in it. */
+  highlights: (reader?: number) => invoke<Highlight[]>('highlights', { reader: reader ?? null }),
   /** Everyone the log keeps reading for: you first, then the readers added in Settings › Library Server. */
   readers: () => invoke<Reader[]>('readers'),
   /** Keep the reading of whoever signs in to the library server as `name` apart from yours. Returns every reader. */

@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 
 use magnitide_core::devices::Scan;
 use magnitide_core::readlog::{
-    self, LOCAL_READER, LogImport, ReadStatus, Reader, ReaderId, ReadingLog, Session, Source, kobalt, kobo, koreader,
-    sidecar,
+    self, LOCAL_READER, LogImport, ReadStatus, Reader, ReaderId, ReadingLog, Session, Source, highlights::Highlight,
+    kobalt, kobo, koreader, sidecar,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -110,6 +110,7 @@ fn import_file(app: &AppHandle, reader: ReaderId, file: &Path, device: Option<&S
     let mut log = ReadingLog::open(&log_path(app)?).map_err(|e| e.to_string())?;
     let name = device.map(|s| s.device.name.as_str());
     let report = log.import(reader, source, name, &books).map_err(|e| e.to_string())?;
+    let mut highlights = 0;
     if source == Source::Kobo {
         // How far each book was when it was closed, for the sittings that
         // don't say (Kobalt's too: a device's are taken in before Kobo's).
@@ -117,10 +118,17 @@ fn import_file(app: &AppHandle, reader: ReaderId, file: &Path, device: Option<&S
         if let Err(e) = kobo::marks(file).and_then(|marks| log.mark(reader, &marks)) {
             eprintln!("reading log: {e}");
         }
+        // The passages marked in its books are in the same database.
+        match kobo::highlights(file, root).and_then(|books| log.highlight(reader, source, name, &books)) {
+            Ok(changed) => highlights = changed,
+            Err(e) => eprintln!("reading log: highlights: {e}"),
+        }
     }
     // A session that only went on isn't new, but its time is.
     if report.sessions > 0 {
         let _ = app.emit(READING_LOG_CHANGED_EVENT, true);
+    } else if highlights > 0 {
+        let _ = app.emit(READING_LOG_CHANGED_EVENT, false);
     }
     Ok(report)
 }
@@ -137,17 +145,28 @@ pub fn device_connected(app: &AppHandle, scan: &Scan) {
             eprintln!("reading {} on {}: {e}", file.display(), scan.device.name);
         }
     }
-    // Where KOReader says its books stand (finished, and when): kept in a
-    // file beside each book, not in its statistics. For the books the log
-    // has by now, so there's nothing to note without a log.
-    let standings = sidecar::on_device(root);
-    let Some(path) = log_path(app).ok().filter(|p| p.is_file() && !standings.is_empty()) else { return };
-    match ReadingLog::open(&path).and_then(|mut log| log.note(LOCAL_READER, &standings)) {
+    // What KOReader keeps in a file beside each book, not in its statistics:
+    // where the book stands (finished, and when), and the passages marked
+    // in it. Where books stand is for the ones the log has by now, so
+    // without highlights there's nothing to make a log for.
+    let kept = sidecar::on_device(root);
+    let standings: Vec<_> = kept.iter().filter_map(sidecar::Kept::standing).collect();
+    let highlights: Vec<_> =
+        kept.into_iter().filter(|k| !k.highlights.is_empty()).map(|k| (k.document, k.highlights)).collect();
+    let Some(path) = log_path(app).ok().filter(|p| !highlights.is_empty() || (p.is_file() && !standings.is_empty()))
+    else {
+        return;
+    };
+    let told = ReadingLog::open(&path).and_then(|mut log| {
+        let highlights = log.highlight(LOCAL_READER, Source::KoReader, Some(&scan.device.name), &highlights)?;
+        Ok(highlights + log.note(LOCAL_READER, &standings)?)
+    });
+    match told {
         Ok(0) => {}
         Ok(_) => {
             let _ = app.emit(READING_LOG_CHANGED_EVENT, false);
         }
-        Err(e) => eprintln!("reading where KOReader's books stand on {}: {e}", scan.device.name),
+        Err(e) => eprintln!("reading what KOReader keeps of its books on {}: {e}", scan.device.name),
     }
 }
 
@@ -216,6 +235,23 @@ pub async fn reading_log(
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
+}
+
+/// The passages marked in a reader's books (yours, unless `reader` says
+/// whose), with what was written about them: book by book (`document` is a
+/// `LoggedBook`'s id), each book's in the order they come in it.
+#[tauri::command]
+pub async fn highlights(app: AppHandle, reader: Option<ReaderId>) -> CmdResult<Vec<Highlight>> {
+    let path = log_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        ReadingLog::open(&path)?.highlights(reader.unwrap_or(LOCAL_READER))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e: magnitide_core::Error| e.to_string())
 }
 
 /// The reading log as a library action reads it (the `reading-log`

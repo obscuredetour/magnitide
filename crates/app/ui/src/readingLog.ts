@@ -8,6 +8,7 @@ import { batch, createEffect, createMemo, createRoot, createSignal, on } from 's
 import {
   api,
   errorMessage,
+  type Highlight,
   type LoggedBook,
   onReadingLogChanged,
   type Reader,
@@ -31,6 +32,9 @@ export const LOCAL_READER = 1;
  */
 const [mine, setMine] = createSignal<ReadingLogData>(EMPTY);
 const [theirs, setTheirs] = createSignal<ReadingLogData>(EMPTY);
+
+/** The passages you marked in your books and what you wrote about them, each book's in the order they come in it. */
+const [marked, setMarked] = createSignal<Highlight[]>([]);
 
 /** Everyone the log keeps reading for: you first (see Settings › Library Server). */
 const [readers, setReaders] = createSignal<Reader[]>([]);
@@ -57,9 +61,10 @@ export async function refreshReadingLog(): Promise<void> {
     const everyone = await api.readers();
     // Someone removed in Settings is no longer there to show.
     const whose = everyone.some((r) => r.id === logReader()) ? logReader() : LOCAL_READER;
-    const [yours, others] = await Promise.all([
+    const [yours, others, passages] = await Promise.all([
       api.readingLog(),
       whose === LOCAL_READER ? EMPTY : api.readingLog(whose),
+      api.highlights(),
     ]);
     if (run !== seq) return;
     batch(() => {
@@ -67,6 +72,7 @@ export async function refreshReadingLog(): Promise<void> {
       setLogReader(whose);
       setMine(yours);
       setTheirs(others);
+      setMarked(passages);
     });
   } catch (err) {
     console.warn('reading log:', errorMessage(err));
@@ -503,4 +509,45 @@ export async function importStatisticsFile(): Promise<void> {
   }
 }
 
-export type { ReadingSession };
+/**
+ * The passages you marked in a library book, in the order they come in it,
+ * whichever e-readers they were made on (each keeps the book as its own in
+ * the log). Those with no place known come last, oldest first.
+ */
+export function bookHighlights(books: LoggedBook[], all: Highlight[], bookId: number): Highlight[] {
+  const documents = new Set(books.filter((b) => b.bookId === bookId).map((b) => b.id));
+  if (!documents.size) return [];
+  const found = all.filter((h) => documents.has(h.document));
+  // One e-reader's are in order already.
+  if (documents.size > 1) {
+    found.sort(
+      (a, b) => (a.position ?? Infinity) - (b.position ?? Infinity) || (a.made ?? 0) - (b.made ?? 0) || a.id - b.id,
+    );
+  }
+  return found;
+}
+
+/** Your highlights in a library book (see `bookHighlights`). */
+export const highlightsOf = (bookId: number) => bookHighlights(mine().books, marked(), bookId);
+
+/**
+ * A book's highlights as Markdown, to paste into notes: its title and
+ * authors, then each passage as a quotation under its chapter's heading,
+ * with what was written about it beneath.
+ */
+export function highlightsMarkdown(title: string, authors: string[], highlights: Highlight[]): string {
+  const lines = [`# ${title}`];
+  if (authors.length) lines.push('', authors.join(', '));
+  let chapter: string | null = null;
+  for (const h of highlights) {
+    if (h.chapter && h.chapter !== chapter) {
+      chapter = h.chapter;
+      lines.push('', `## ${chapter}`);
+    }
+    if (h.text) lines.push('', ...h.text.split('\n').map((line) => `> ${line}`.trimEnd()));
+    if (h.note) lines.push('', h.note);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export type { Highlight, ReadingSession };

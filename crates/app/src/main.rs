@@ -181,6 +181,7 @@ fn main() {
             reading_log::add_reader,
             reading_log::remove_reader,
             reading_log::say_finished,
+            reading_log::highlights,
             commands::open_library,
             commands::close_library,
             commands::create_library,

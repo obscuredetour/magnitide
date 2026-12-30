@@ -301,6 +301,21 @@ one thing it writes is KOReader reading positions, in their own database.
   is read again for five minutes or more, to the software's "finished" or to
   its "reading" away from the book's end (`standing` in `core::readlog`).
   `user_books.status` in the library still follows synced positions alone.
+- **Highlights and notes** are the reading log's too (`highlights`, one row a
+  passage, each a document's; `core::readlog::highlights`): the passage, what
+  was written about it, its chapter, when it was made, and a `position`
+  (0–1) that's only for putting a book's in order. They're read where the
+  reading is: Kobo's `Bookmark` table (`kobo::highlights`: the chapter is the
+  table of contents' name for the file a highlight is in, and the position
+  no nearer than the file's place among the book's), and the `annotations`
+  of KOReader's settings file (`sidecar`, with the older `bookmarks` for
+  books not opened since 2024), which names none, so when one was made
+  stands for a name. A book with highlights and no sittings is in the log
+  for those. An import is what the device has now: for a book it brings
+  highlights of, the stored ones from that device that it didn't bring are
+  deleted; a book it brings none of keeps what it had. The UI has all of
+  yours at once (the `highlights` command) and finds a library book's
+  through the log's own matching of documents to books.
 - tiny_http with four worker threads. The address shown comes from the
   network adapters, skipping VPN tunnels and virtual adapters (point-to-point,
   /32, or tunnel-like names): with a VPN up, the default route's address is

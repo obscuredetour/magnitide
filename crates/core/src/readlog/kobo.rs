@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
+use super::highlights::NewHighlight;
 use super::{Document, EARLIEST, Mark, NewSession, ReadStatus, Snapshot, columns, on_device};
 use crate::error::{Error, Result};
 use crate::fingerprint::partial_md5;
@@ -103,6 +104,149 @@ pub fn marks(path: &Path) -> Result<Vec<Mark>> {
         out.push(Mark { title, at, progress: percent / 100.0, pages });
     }
     Ok(out)
+}
+
+/// The highlights and notes in the Kobo database at `path`, book by book.
+/// `device` is where the Kobo is mounted, when it's connected, as for
+/// [`read`]: a sideloaded book is then the same book its sittings are.
+///
+/// Kobo keeps them in its `Bookmark` table, with the book (`VolumeID`) and
+/// the file inside it (`ContentID`) each is in, and how far through that
+/// file it is. The chapter's name is the table of contents' for that file,
+/// where there is one. A dog-eared page is there too, with no words, and
+/// isn't a highlight; nor is one Kobo has hidden (deleted, not yet synced).
+/// A database without the table has none.
+pub fn highlights(path: &Path, device: Option<&Path>) -> Result<Vec<(Document, Vec<NewHighlight>)>> {
+    let copy = Snapshot::of(path)?;
+    let conn = Connection::open(&copy.file)?;
+    let result = highlights_from(&conn, device);
+    drop(conn);
+    result
+}
+
+fn highlights_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, Vec<NewHighlight>)>> {
+    let have = columns(conn, "Bookmark").unwrap_or_default();
+    if !["BookmarkID", "VolumeID", "Text", "Annotation", "DateCreated"].iter().all(|c| have.contains(*c)) {
+        return Ok(Vec::new());
+    }
+    let or_null = |column: &str| if have.contains(column) { format!("b.{column}") } else { "NULL".to_owned() };
+    // Hidden is 'true' or 'false' as text, or a number, by the software's age.
+    let shown = if have.contains("Hidden") { "lower(coalesce(b.Hidden, 'false')) NOT IN ('true', '1')" } else { "1" };
+    // Its times are UTC, as text.
+    let mut stmt = conn.prepare(&format!(
+        "SELECT b.BookmarkID, b.VolumeID, {file}, b.Text, b.Annotation,
+                CAST(strftime('%s', nullif(b.DateCreated, '')) AS INTEGER),
+                CAST(strftime('%s', nullif({modified}, '')) AS INTEGER), {through}, c.Title, c.Attribution
+         FROM Bookmark b JOIN content c ON c.ContentID = b.VolumeID AND c.ContentType = ?1
+         WHERE {shown}
+         ORDER BY b.VolumeID, b.BookmarkID",
+        file = or_null("ContentID"),
+        modified = or_null("DateModified"),
+        through = or_null("ChapterProgress"),
+    ))?;
+    let rows = stmt.query_map([BOOK], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2).unwrap_or(None),
+            r.get::<_, Option<String>>(3).unwrap_or(None),
+            r.get::<_, Option<String>>(4).unwrap_or(None),
+            r.get::<_, Option<i64>>(5).unwrap_or(None),
+            r.get::<_, Option<i64>>(6).unwrap_or(None),
+            r.get::<_, Option<f64>>(7).unwrap_or(None),
+            r.get::<_, Option<String>>(8)?,
+            r.get::<_, Option<String>>(9)?,
+        ))
+    })?;
+
+    struct Book {
+        document: Document,
+        files: Vec<File>,
+        highlights: Vec<NewHighlight>,
+    }
+    let mut books: BTreeMap<String, Book> = BTreeMap::new();
+    for row in rows {
+        let (id, volume, file, text, note, made, changed, through, title, attribution) = row?;
+        let text = text.unwrap_or_default().trim().to_owned();
+        let note = note.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+        let title = title.unwrap_or_default().trim().to_owned();
+        if title.is_empty() || (text.is_empty() && note.is_none()) {
+            continue;
+        }
+        if !books.contains_key(&volume) {
+            let document = Document::named(
+                device.and_then(|root| on_device(root, &volume)).and_then(|f| partial_md5(&f).ok()),
+                title,
+                authors(&attribution.unwrap_or_default()),
+            );
+            let files = files_of(conn, &volume)?;
+            books.insert(volume.clone(), Book { document, files, highlights: Vec::new() });
+        }
+        let Some(book) = books.get_mut(&volume) else { continue };
+        let (chapter, position) = match file.as_deref() {
+            Some(file) => place(&book.files, file, through),
+            None => (None, None),
+        };
+        // Not times from a clock that hadn't been set.
+        let made = made.filter(|&at| at >= EARLIEST);
+        let changed = changed.filter(|&at| at >= EARLIEST && Some(at) != made);
+        book.highlights.push(NewHighlight { id, text, note, chapter, position, made, changed });
+    }
+    Ok(books.into_values().map(|b| (b.document, b.highlights)).collect())
+}
+
+/// `content.ContentType` of a file inside a book, in the order they're
+/// read, and of an entry in its table of contents (which, for the books
+/// Kobo's own way of laying out, names the file with a number after it).
+const FILE: i64 = 9;
+const CONTENTS: i64 = 899;
+
+/// A file inside a book, or an entry in its table of contents.
+struct File {
+    id: String,
+    kind: i64,
+    title: String,
+    /// Its place among the book's others of its kind.
+    index: i64,
+}
+
+/// The files and contents entries of the book Kobo calls `volume`, files
+/// first, each kind in its order.
+fn files_of(conn: &Connection, volume: &str) -> Result<Vec<File>> {
+    let have = columns(conn, "content")?;
+    let of = if have.contains("BookID") { "BookID = ?1" } else { "substr(ContentID, 1, length(?1)) = ?1" };
+    let index = if have.contains("VolumeIndex") { "coalesce(VolumeIndex, 0)" } else { "0" };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT ContentID, CAST(ContentType AS INTEGER), coalesce(Title, ''), {index} FROM content
+         WHERE {of} AND ContentType IN (?2, ?3)
+         ORDER BY CAST(ContentType AS INTEGER), {index}, ContentID"
+    ))?;
+    let rows = stmt.query_map((volume, FILE, CONTENTS), |r| {
+        Ok(File { id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, index: r.get(3)? })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The name of the chapter a highlight in `file` is in, and where in the
+/// book it is (0–1): `through` is how far through that file, so this is no
+/// nearer than the files are alike in length, and is for putting a book's
+/// highlights in order.
+fn place(files: &[File], file: &str, through: Option<f64>) -> (Option<String>, Option<f64>) {
+    let named = |f: &File| Some(f.title.trim()).filter(|t| !t.is_empty() && !file.ends_with(t)).map(str::to_owned);
+    let spine: Vec<&File> = files.iter().filter(|f| f.kind == FILE).collect();
+    let at = spine.iter().position(|f| f.id == file);
+    // The table of contents' entry for the file, or else the file's own
+    // name for itself (which may be only what the file is called).
+    let entry = files
+        .iter()
+        .filter(|f| {
+            f.kind == CONTENTS && f.id.strip_prefix(file).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        })
+        .min_by_key(|f| f.index);
+    let chapter = entry.and_then(named).or_else(|| at.and_then(|i| named(spine[i])));
+    let through = through.filter(|t| t.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
+    let position = at.map(|i| (i as f64 + through) / spine.len() as f64);
+    (chapter, position)
 }
 
 fn unrecognised(why: &str) -> Error {
@@ -499,6 +643,111 @@ mod tests {
         };
         log.import(LOCAL_READER, Source::Kobalt, None, &[(dune, vec![kobalts])]).unwrap();
         assert_eq!(told(&log), [(Source::Kobo, None, Some(0.05), 18), (Source::Kobalt, Some(0.05), Some(0.12), 30)]);
+    }
+
+    #[test]
+    fn kobos_highlights_and_notes_come_book_by_book() {
+        use chrono::{TimeZone, Utc};
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("KoboReader.sqlite");
+        std::fs::write(tmp.path().join("dune.epub"), "dune").unwrap();
+        database(
+            &db,
+            &[
+                ("file:///mnt/onboard/dune.epub", "Dune", "Frank Herbert", &[1_000], &[1_600]),
+                // Never opened: a book is in the log for its highlights too.
+                ("0b1e", "Emma", "Jane Austen", &[], &[]),
+            ],
+        );
+        // A database that keeps none has none.
+        assert_eq!(highlights(&db, None).unwrap(), []);
+
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE content ADD COLUMN BookID TEXT;
+                 ALTER TABLE content ADD COLUMN VolumeIndex INTEGER;
+                 CREATE TABLE Bookmark (BookmarkID TEXT NOT NULL, VolumeID TEXT NOT NULL, ContentID TEXT NOT NULL,
+                     Text TEXT, Annotation TEXT, DateCreated TEXT, DateModified TEXT,
+                     ChapterProgress REAL NOT NULL DEFAULT 0, Hidden BOOL NOT NULL DEFAULT 0, Type TEXT,
+                     PRIMARY KEY (BookmarkID));
+                 -- Dune's files name their chapters. Emma's (laid out Kobo's way) are named for
+                 -- themselves, and its table of contents names the second.
+                 INSERT INTO content (ContentID, ContentType, Title, BookID, VolumeIndex) VALUES
+                     ('file:///mnt/onboard/dune.epub#(1)two.xhtml', 9, 'Book Two', 'file:///mnt/onboard/dune.epub', 1),
+                     ('file:///mnt/onboard/dune.epub#(0)one.xhtml', 9, 'Book One', 'file:///mnt/onboard/dune.epub', 0),
+                     ('0b1e!OEBPS!ch1.xhtml', 9, 'ch1.xhtml', '0b1e', 0),
+                     ('0b1e!OEBPS!ch2.xhtml', 9, 'ch2.xhtml', '0b1e', 1),
+                     ('0b1e!OEBPS!ch2.xhtml-2', 899, 'A later heading', '0b1e', 3),
+                     ('0b1e!OEBPS!ch2.xhtml-1', 899, 'Volume I, Chapter 2', '0b1e', 2);
+                 INSERT INTO Bookmark (BookmarkID, VolumeID, ContentID, Text, Annotation, DateCreated, DateModified,
+                     ChapterProgress, Hidden, Type) VALUES
+                     ('h2', 'file:///mnt/onboard/dune.epub', 'file:///mnt/onboard/dune.epub#(1)two.xhtml',
+                      '  The spice must flow.
+', NULL, '2026-12-20T21:00:00.000', NULL, 0.5, 'false', 'highlight'),
+                     ('h1', 'file:///mnt/onboard/dune.epub', 'file:///mnt/onboard/dune.epub#(0)one.xhtml',
+                      'Fear is the mind-killer.', 'the litany', '2026-12-20T20:00:00Z', '2026-12-21T08:00:00Z', 0.25,
+                      'false', 'note'),
+                     -- A note on its own, in a file the book no longer lists, made before the clock was set.
+                     ('n1', 'file:///mnt/onboard/dune.epub', 'file:///mnt/onboard/dune.epub#(9)gone.xhtml',
+                      '', 'read this again', '2000-01-01T00:00:00Z', '', 0, 0, 'note'),
+                     -- A dog-eared page, and a highlight Kobo has hidden.
+                     ('d1', 'file:///mnt/onboard/dune.epub', 'file:///mnt/onboard/dune.epub#(0)one.xhtml',
+                      NULL, NULL, '2026-12-20T20:30:00Z', NULL, 0.5, 'false', 'dogear'),
+                     ('x1', 'file:///mnt/onboard/dune.epub', 'file:///mnt/onboard/dune.epub#(0)one.xhtml',
+                      'deleted', NULL, '2026-12-20T20:40:00Z', NULL, 0.6, 'true', 'highlight'),
+                     ('e1', '0b1e', '0b1e!OEBPS!ch1.xhtml', 'handsome, clever, and rich', NULL,
+                      '2026-12-22T09:00:00Z', NULL, 0.1, 'false', 'highlight'),
+                     ('e2', '0b1e', '0b1e!OEBPS!ch2.xhtml', 'a valetudinarian all his life', NULL,
+                      '2026-12-22T10:00:00Z', NULL, 0, 'false', 'highlight');",
+            )
+            .unwrap();
+        let at = |day, hour| Some(Utc.with_ymd_and_hms(2026, 12, day, hour, 0, 0).unwrap().timestamp());
+        let marked = |id: &str, text: &str, chapter: Option<&str>, position, made| NewHighlight {
+            id: id.into(),
+            text: text.into(),
+            note: None,
+            chapter: chapter.map(str::to_owned),
+            position,
+            made,
+            changed: None,
+        };
+
+        let books = highlights(&db, Some(tmp.path())).unwrap();
+        let [(emma, emmas), (dune, dunes)] = books.as_slice() else { panic!("two books, not {}", books.len()) };
+        assert_eq!(
+            (emma.title.as_str(), &emma.authors, &emma.fingerprint),
+            ("Emma", &vec!["Jane Austen".to_owned()], &None)
+        );
+        assert_eq!(
+            emmas,
+            &[
+                marked("e1", "handsome, clever, and rich", None, Some(0.05), at(22, 9)),
+                marked("e2", "a valetudinarian all his life", Some("Volume I, Chapter 2"), Some(0.5), at(22, 10)),
+            ]
+        );
+        // The same book its sittings are: by its file's fingerprint, the device being there.
+        assert_eq!(dune.fingerprint, Some(partial_md5(&tmp.path().join("dune.epub")).unwrap()));
+        assert_eq!(dune.fingerprint, read(&db, Some(tmp.path())).unwrap()[0].0.fingerprint);
+        assert_eq!(
+            dunes,
+            &[
+                NewHighlight {
+                    note: Some("the litany".into()),
+                    changed: at(21, 8),
+                    ..marked("h1", "Fear is the mind-killer.", Some("Book One"), Some(0.125), at(20, 20))
+                },
+                marked("h2", "The spice must flow.", Some("Book Two"), Some(0.75), at(20, 21)),
+                NewHighlight { note: Some("read this again".into()), ..marked("n1", "", None, None, None) },
+            ]
+        );
+
+        // Into the log: Dune's beside its sittings, Emma for these alone.
+        let mut log = ReadingLog::in_memory().unwrap();
+        log.import(LOCAL_READER, Source::Kobo, None, &read(&db, Some(tmp.path())).unwrap()).unwrap();
+        assert_eq!(log.highlight(LOCAL_READER, Source::Kobo, None, &books).unwrap(), 5);
+        let titles: Vec<String> = log.documents(LOCAL_READER).unwrap().into_iter().map(|d| d.document.title).collect();
+        assert_eq!(titles, ["Dune", "Emma"]);
     }
 
     #[test]
