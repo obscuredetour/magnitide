@@ -2,8 +2,9 @@
 //! they wrote about them, kept in the log beside the book's sittings.
 //!
 //! They come from the same places the reading does: Kobo's software keeps
-//! them in its database ([`super::kobo::highlights`]), KOReader in the file
-//! beside each book ([`super::sidecar`]). A book with highlights and no
+//! them in its database ([`super::kobo::highlights`]), Kobalt in its own
+//! ([`super::kobalt::highlights`]), KOReader in the file beside each book
+//! ([`super::sidecar`]). A book with highlights and no
 //! sittings is in the log for those alone.
 //!
 //! A device's highlights are the ones it has now. For a book it brings any

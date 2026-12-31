@@ -307,7 +307,10 @@ one thing it writes is KOReader reading positions, in their own database.
   (0–1) that's only for putting a book's in order. They're read where the
   reading is: Kobo's `Bookmark` table (`kobo::highlights`: the chapter is the
   table of contents' name for the file a highlight is in, and the position
-  no nearer than the file's place among the book's), and the `annotations`
+  no nearer than the file's place among the book's), Kobalt's own
+  (`kobalt::highlights`: kind 1 of `entries` in its database, with the
+  chapter's name, and a place in the book's file that says how far through
+  it is while the file is at hand, as its sittings' do), and the `annotations`
   of KOReader's settings file (`sidecar`, with the older `bookmarks` for
   books not opened since 2024), which names none, so when one was made
   stands for a name. A book with highlights and no sittings is in the log

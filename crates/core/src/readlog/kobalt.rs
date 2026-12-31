@@ -1,5 +1,6 @@
 //! Kobalt's reading sessions (`kobalt.sqlite` in its profile; on a Kobo,
-//! `.adds/kobalt/userdata/`), as sessions.
+//! `.adds/kobalt/userdata/`), as sessions, and the passages marked in it
+//! ([`highlights`]).
 //!
 //! Kobalt records sessions itself (`reading_sessions`): a UUID, the book,
 //! when it started and was last seen, and the time actually spent reading,
@@ -23,8 +24,9 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
+use super::highlights::NewHighlight;
 use super::position::BookText;
-use super::{Document, NewSession, Snapshot, columns, on_device};
+use super::{Document, EARLIEST, NewSession, Snapshot, columns, on_device};
 use crate::error::{Error, Result};
 use crate::fingerprint::partial_md5;
 
@@ -168,6 +170,104 @@ fn read_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, 
     Ok(books.into_values().map(|b| (b.document, b.sessions)).collect())
 }
 
+/// The list of a book's that holds its highlights (`entries.kind`). The
+/// other Kobalt keeps (0) had nothing in it on the Kobo this was written
+/// against, and is left alone.
+const HIGHLIGHTS: i64 = 1;
+
+/// The passages marked in Kobalt, and what was written about them, book by
+/// book: Kobalt keeps its own (`entries`), apart from the ones Kobo's
+/// software keeps of the books read in that. `device` as for [`read`]: a
+/// book's file there names the book, and says how far through it each
+/// passage is.
+pub fn highlights(path: &Path, device: Option<&Path>) -> Result<Vec<(Document, Vec<NewHighlight>)>> {
+    let copy = Snapshot::of(path)?;
+    let conn = Connection::open(&copy.file)?;
+    let result = highlights_from(&conn, device);
+    drop(conn);
+    result
+}
+
+fn highlights_from(conn: &Connection, device: Option<&Path>) -> Result<Vec<(Document, Vec<NewHighlight>)>> {
+    // A Kobalt from before it kept any has none to give.
+    let have = columns(conn, "entries")?;
+    let named = columns(conn, "books")?;
+    if !["book", "kind", "id", "start", "text", "chapter", "created", "note"].iter().all(|c| have.contains(*c))
+        || !["book", "identity", "title"].iter().all(|c| named.contains(*c))
+    {
+        return Ok(Vec::new());
+    }
+    // Its list of books has no authors: the book's last sitting names them.
+    let sessions = columns(conn, "reading_sessions")?;
+    let author = if ["book", "author", "started"].iter().all(|c| sessions.contains(*c)) {
+        "(SELECT s.author FROM reading_sessions s WHERE s.book = e.book ORDER BY s.started DESC LIMIT 1)"
+    } else {
+        "NULL"
+    };
+
+    struct Book {
+        document: Document,
+        highlights: Vec<NewHighlight>,
+        text: Option<BookText>,
+    }
+    let mut books: BTreeMap<String, Book> = BTreeMap::new();
+    // When one was made is written out ("2026-12-30T16:48:52Z").
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.book, b.identity, b.title, {author}, e.id, e.text, e.note, e.chapter, e.start,
+                CAST(strftime('%s', e.created) AS INTEGER)
+         FROM entries e JOIN books b ON b.book = e.book
+         WHERE e.kind = ?1 ORDER BY e.book, e.created, e.id",
+    ))?;
+    let rows = stmt.query_map([HIGHLIGHTS], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3).unwrap_or(None),
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+            r.get::<_, Option<i64>>(9).unwrap_or(None),
+        ))
+    })?;
+    let kept = |s: &str| Some(s.trim().to_owned()).filter(|s| !s.is_empty());
+    for row in rows {
+        let (book, identity, title, author, id, text, note, chapter, start, made) = row?;
+        let (text, note) = (text.trim(), kept(&note));
+        if text.is_empty() && note.is_none() {
+            continue;
+        }
+        let entry = books.entry(book).or_insert_with(|| {
+            let file = device.and_then(|root| on_device(root, &identity));
+            Book {
+                document: Document::named(
+                    file.as_deref().and_then(|f| partial_md5(f).ok()),
+                    title.trim().to_owned(),
+                    author.as_deref().and_then(kept).into_iter().collect(),
+                ),
+                highlights: Vec::new(),
+                text: file.as_deref().and_then(BookText::open),
+            }
+        });
+        // Where it starts, as a place in the book's file: how far through
+        // the book that is takes the file (see the sittings' places).
+        let position = entry.text.as_mut().and_then(|text| text.progress(&start));
+        entry.highlights.push(NewHighlight {
+            id,
+            text: text.to_owned(),
+            note,
+            chapter: kept(&chapter),
+            position,
+            made: made.filter(|&at| at >= EARLIEST),
+            // Kobalt doesn't say when one was last changed.
+            changed: None,
+        });
+    }
+    Ok(books.into_values().map(|b| (b.document, b.highlights)).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +408,128 @@ mod tests {
         assert_eq!(got(Some(&device)), [(Some(0.0), Some(0.4)), (Some(0.4), None), (None, None)]);
         // Away from the device there's no book to measure; what the log already knows stays (see `import`).
         assert_eq!(got(None), [(None, None); 3]);
+    }
+
+    /// Kobalt's highlights and the books they're in, as on a Kobo running 1.0 beta.
+    const MARKED: &str = "
+        CREATE TABLE books(book TEXT PRIMARY KEY,identity TEXT NOT NULL,fingerprint TEXT NOT NULL,title TEXT NOT NULL);
+        CREATE TABLE entries(book TEXT NOT NULL,kind INTEGER NOT NULL,id TEXT NOT NULL,ordinal INTEGER NOT NULL,
+            start TEXT NOT NULL,end TEXT NOT NULL,text TEXT NOT NULL,chapter TEXT NOT NULL,created TEXT NOT NULL,
+            color TEXT NOT NULL,style TEXT NOT NULL,note TEXT NOT NULL,chosen_start TEXT NOT NULL,
+            chosen_end TEXT NOT NULL,start_policy INTEGER NOT NULL,end_policy INTEGER NOT NULL,
+            bytes INTEGER NOT NULL CHECK(bytes>0),PRIMARY KEY(book,kind,id));";
+
+    #[test]
+    fn the_passages_marked_in_kobalt_come_book_by_book_and_in_their_places_while_the_book_is_at_hand() {
+        let tmp = tempfile::tempdir().unwrap();
+        let device = tmp.path().join("KOBOeReader");
+        std::fs::create_dir_all(&device).unwrap();
+        // Three chapters of 100, 300 and 100 letters.
+        let file = device.join("book.kepub.epub");
+        crate::readlog::position::tests::make_book(&file);
+        let db = tmp.path().join("kobalt.sqlite");
+        database(&db, &[("{a}", "book.kepub.epub", "A Book", "Ann Author", 1_000_000, 1_600_000, 300_000)]);
+        // Before it kept any, there are none.
+        assert_eq!(highlights(&db, Some(&device)).unwrap(), []);
+
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(MARKED).unwrap();
+        // A sitting's book is noted by its path alone now.
+        conn.execute("UPDATE reading_sessions SET source_key = '/mnt/onboard/book.kepub.epub'", []).unwrap();
+        for (book, file, title) in
+            [("file-book.kepub.epub", "book.kepub.epub", " A Book "), ("gone", "gone.epub", "Gone")]
+        {
+            conn.execute(
+                "INSERT INTO books VALUES (?1, ?2, 'kobalts-own-hash', ?3)",
+                (book, format!("file:///mnt/onboard/{file}"), title),
+            )
+            .unwrap();
+        }
+        // (book, kind, id, where it starts, passage, chapter, made, note)
+        let entries = [
+            (
+                "file-book.kepub.epub",
+                1,
+                "later",
+                "/body[1]/DocFragment[2]/body[1]/div[1]/p[2]",
+                "The towers of justice are built one brick at a time.",
+                "Chapter 2",
+                "2026-12-30T20:10:19Z",
+                " a thought ",
+            ),
+            (
+                "file-book.kepub.epub",
+                1,
+                "earlier",
+                "/body[1]/DocFragment[1]/body[1]/p[1]/text()[1].0",
+                "What a tool cynicism is to the corrupt",
+                "",
+                "2026-12-30T16:48:52Z",
+                "",
+            ),
+            // Its other list isn't highlights.
+            (
+                "file-book.kepub.epub",
+                0,
+                "page",
+                "/body[1]/DocFragment[1]/body[1]",
+                "a page",
+                "",
+                "2026-12-30T16:00:00Z",
+                "",
+            ),
+            ("gone", 1, "left", "/body[1]/DocFragment[1]/body[1]", "off the device", "", "sometime", ""),
+        ];
+        for (book, kind, id, start, text, chapter, created, note) in entries {
+            conn.execute(
+                "INSERT INTO entries VALUES (?1, ?2, ?3, 0, ?4, ?4, ?5, ?6, ?7, 'gray', 'shaded', ?8, ?4, '', 1, 0, 1)",
+                (book, kind, id, start, text, chapter, created, note),
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let books = highlights(&db, Some(&device)).unwrap();
+        assert_eq!(books.len(), 2);
+        let (book, marked) = &books[0];
+        assert_eq!(
+            (book.fingerprint.clone(), book.title.as_str(), &book.authors[..]),
+            (Some(partial_md5(&file).unwrap()), "A Book", &["Ann Author".to_owned()][..])
+        );
+        assert_eq!(
+            marked,
+            &[
+                NewHighlight {
+                    id: "earlier".into(),
+                    text: "What a tool cynicism is to the corrupt".into(),
+                    note: None,
+                    chapter: None,
+                    position: Some(0.0),
+                    made: Some(1_798_649_332),
+                    changed: None,
+                },
+                NewHighlight {
+                    id: "later".into(),
+                    text: "The towers of justice are built one brick at a time.".into(),
+                    note: Some("a thought".into()),
+                    chapter: Some("Chapter 2".into()),
+                    position: Some(0.4),
+                    made: Some(1_798_661_419),
+                    changed: None,
+                },
+            ]
+        );
+        // A book that's left the device has its title to go by, and no places.
+        let (gone, left) = &books[1];
+        assert_eq!((gone.fingerprint.as_deref(), gone.title.as_str(), gone.authors.len()), (None, "Gone", 0));
+        assert_eq!((left[0].text.as_str(), left[0].position, left[0].made), ("off the device", None, None));
+        // The sittings are the same book's, however Kobalt noted its file.
+        assert_eq!(read(&db, Some(&device)).unwrap()[0].0.fingerprint, book.fingerprint);
+
+        // Away from the device, the same passages, by their books' titles.
+        let away = highlights(&db, None).unwrap();
+        assert!(away.iter().all(|(d, h)| d.fingerprint.is_none() && h.iter().all(|h| h.position.is_none())));
+        assert_eq!(away.iter().map(|(_, h)| h.len()).sum::<usize>(), 3);
     }
 
     #[test]

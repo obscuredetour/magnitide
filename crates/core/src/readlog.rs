@@ -839,9 +839,10 @@ impl Drop for Snapshot {
 }
 
 /// The file a Kobo's software names by where it is on the device itself
-/// ("file:///mnt/onboard/Author/Book.epub"), on the device mounted at `root`.
+/// ("file:///mnt/onboard/Author/Book.epub", or the path alone, as Kobalt
+/// has come to note a sitting's book), on the device mounted at `root`.
 pub(crate) fn on_device(root: &Path, url: &str) -> Option<PathBuf> {
-    let rel = url.strip_prefix("file:///mnt/onboard/")?;
+    let rel = url.strip_prefix("file://").unwrap_or(url).strip_prefix("/mnt/onboard/")?;
     // Nothing outside the device, whatever the database says.
     if rel.split('/').any(|part| part == "..") {
         return None;

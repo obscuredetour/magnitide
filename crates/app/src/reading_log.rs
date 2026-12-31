@@ -118,8 +118,16 @@ fn import_file(app: &AppHandle, reader: ReaderId, file: &Path, device: Option<&S
         if let Err(e) = kobo::marks(file).and_then(|marks| log.mark(reader, &marks)) {
             eprintln!("reading log: {e}");
         }
-        // The passages marked in its books are in the same database.
-        match kobo::highlights(file, root).and_then(|books| log.highlight(reader, source, name, &books)) {
+    }
+    // The passages marked in its books are in the same database: Kobo's
+    // keeps those of its own reader, Kobalt those of Kobalt.
+    let marked = match source {
+        Source::Kobo => Some(kobo::highlights(file, root)),
+        Source::Kobalt => Some(kobalt::highlights(file, root)),
+        _ => None,
+    };
+    if let Some(marked) = marked {
+        match marked.and_then(|books| log.highlight(reader, source, name, &books)) {
             Ok(changed) => highlights = changed,
             Err(e) => eprintln!("reading log: highlights: {e}"),
         }
