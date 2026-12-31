@@ -318,6 +318,8 @@ pub fn load(
             authors: b.authors,
             percent: b.percent,
             left_secs: b.left_secs,
+            status: b.status,
+            finished: b.finished,
         })
         .collect();
     Ok((books, data.sessions))

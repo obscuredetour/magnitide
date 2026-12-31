@@ -197,7 +197,12 @@ A library action imports four more interfaces:
   capability. `books()` gives every book with reading in it (the log is
   the user's, not a library's, so `book` is the open library's id only
   when it's one of its books; the title and authors are as the reader had
-  them), with how far the reader last was. `sessions(document, since)`
+  them), with how far the reader last was, where it stands (`status`:
+  reading, finished or on hold, the user's word over the reader's) and
+  for a finished book when (`finished`). A sitting never ends at a book's
+  very end, since a reader notes the top of the page it's on, so
+  `status` is how to tell a book read through from one left at 99%.
+  `sessions(document, since)`
   gives the sittings, oldest first, of one book or all, optionally only
   those that ended at or after a time: what recorded each (`koreader`,
   `kobalt`, `kobo`), the device, start and end (seconds since 1970, UTC),

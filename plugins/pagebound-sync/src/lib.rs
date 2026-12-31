@@ -318,14 +318,34 @@ struct Pending {
     remote: plan::Remote,
     /// The first day the log has reading of it.
     began: i64,
+    /// None of them when Pagebound is as far along and the book only wants finishing.
     days: Vec<DayEnd>,
+    /// The day it was finished, when the log says it was and Pagebound doesn't.
+    finish: Option<i64>,
 }
 
 impl Pending {
     /// What's sent: every day, or only where the book stands now.
     fn days(&self, each: bool) -> &[DayEnd] {
-        if each { &self.days } else { &self.days[self.days.len() - 1..] }
+        if each { &self.days } else { &self.days[self.days.len().saturating_sub(1)..] }
     }
+}
+
+/// Whether a book was moved to Finished on Pagebound, or is finished or
+/// given up there by the user's own hand: either way, not to ask about again.
+fn settled(document: u64) -> bool {
+    settings::get(&format!("done.{document}")).is_some()
+}
+
+fn settle(document: u64) {
+    // Going without only means asking again.
+    let _ = settings::set(&format!("done.{document}"), "yes");
+}
+
+/// Whether finishing books is something the user has let through at a
+/// review: until then it's only done at one.
+fn finishes() -> bool {
+    settings::get("finishes").as_deref() == Some("yes")
 }
 
 /// Where the log has a book: its last day of reading and how far that got.
@@ -376,8 +396,18 @@ fn sync(review: bool) -> Result<String, String> {
             let Some(percent) = book.percent else { continue };
             days.push(DayEnd { day: last, percent: f64::from(percent) });
         }
+        // Finished, by the reader's word or the user's: that day ends at the book's end.
+        let finished = match (book.status, book.finished) {
+            (Some(reading::ReadStatus::Finished), Some(at)) => Some(reading::local_day(at, starts)),
+            _ => None,
+        };
+        if let Some(day) = finished {
+            days = plan::finished_on(days, day);
+        }
         let sent = settings::get(&format!("sent.{}", book.document)).and_then(|s| Sent::parse(&s));
-        if plan::to_send(&days, sent, 0).is_empty() {
+        // Nothing further to send, and nothing to finish (or that's settled).
+        let finish = finished.filter(|_| !settled(book.document));
+        if plan::to_send(&days, sent, 0).is_empty() && finish.is_none() {
             continue;
         }
         // By itself: not the books held back at a review, nor those Pagebound
@@ -386,7 +416,7 @@ fn sync(review: bool) -> Result<String, String> {
             continue;
         }
         let began = sittings.iter().map(|s| s.0).min().unwrap_or(last);
-        fresh.push((book, days, sent, began, last));
+        fresh.push((book, days, sent, began, last, finish));
     }
     if fresh.is_empty() {
         return Ok("Pagebound is up to date".into());
@@ -402,7 +432,7 @@ fn sync(review: bool) -> Result<String, String> {
 
     let (mut pending, mut unknown, mut problems) = (Vec::new(), 0usize, Vec::new());
     let total = fresh.len() as u32;
-    for (i, (book, days, sent, began, last)) in fresh.into_iter().enumerate() {
+    for (i, (book, days, sent, began, last, finish)) in fresh.into_iter().enumerate() {
         ui::status(&format!("Checking {}…", book.title));
         ui::progress(i as u32, total);
         let link = match link_of(book.document) {
@@ -429,19 +459,28 @@ fn sync(review: bool) -> Result<String, String> {
             // Finished or given up there: the user's word on it stands.
             Some(s) if s.status == "finished" || s.status == "dnf" => {
                 see(book.document, &days);
+                if finish.is_some() {
+                    settle(book.document);
+                }
                 continue;
             }
             Some(s) => s.progress,
             None => 0,
         };
         let ahead = plan::to_send(&days, sent, there);
-        if ahead.is_empty() {
+        // With nothing further to send, only a book being read there is finished:
+        // one that's elsewhere, or nowhere, was put there by hand.
+        let reading = remote.shelved.as_ref().is_some_and(|s| s.status == "current");
+        let finish = finish.filter(|_| !ahead.is_empty() || reading);
+        if ahead.is_empty() && finish.is_none() {
             see(book.document, &days);
         } else {
-            pending.push(Pending { document: book.document, title, uuid, remote, began, days: ahead });
+            pending.push(Pending { document: book.document, title, uuid, remote, began, days: ahead, finish });
         }
     }
 
+    // Finished books left as they are on Pagebound, for a review to finish.
+    let mut waiting = 0usize;
     let each = if review {
         match ask(&pending, unknown)? {
             Some((picked, each)) => {
@@ -455,19 +494,30 @@ fn sync(review: bool) -> Result<String, String> {
             None => return Ok("Nothing sent to Pagebound".into()),
         }
     } else {
-        // By itself: not the books the user held back at a review.
+        // By itself: not the books the user held back at a review, and no
+        // book is finished until one has been at a review.
         pending.retain(|book| !held(book.document));
+        if !finishes() {
+            for book in &mut pending {
+                waiting += usize::from(book.finish.take().is_some());
+            }
+            pending.retain(|book| !book.days.is_empty());
+        }
         settings::get("each-day").as_deref() == Some("yes")
     };
+    if review && pending.iter().any(|book| book.finish.is_some()) {
+        settings::set("finishes", "yes")?;
+    }
 
-    let (mut sent_days, mut sent_books) = (0usize, 0usize);
+    let (mut sent_days, mut sent_books, mut finished_books) = (0usize, 0usize, 0usize);
     for (i, book) in pending.iter().enumerate() {
         ui::status(&format!("Sending {}…", book.title));
         ui::progress(i as u32, pending.len() as u32);
         match send_book(&session, book, each, today) {
-            Ok(n) => {
-                sent_days += n;
-                sent_books += 1;
+            Ok((days, finished)) => {
+                sent_days += days;
+                sent_books += usize::from(days > 0);
+                finished_books += usize::from(finished);
             }
             Err(e) => problems.push(format!("{}: {e}", book.title)),
         }
@@ -475,10 +525,12 @@ fn sync(review: bool) -> Result<String, String> {
     for p in &problems {
         log::error(p);
     }
-    if sent_books == 0 && !problems.is_empty() {
+    if sent_books + finished_books == 0 && !problems.is_empty() {
         return Err(problems.join("\n"));
     }
     let mut summary = match (sent_books, each) {
+        (0, _) if finished_books == 1 => "Marked 1 book finished on Pagebound".to_owned(),
+        (0, _) if finished_books > 1 => format!("Marked {finished_books} books finished on Pagebound"),
         (0, _) => "Pagebound is up to date".to_owned(),
         (1, false) => "Sent 1 book's progress to Pagebound".to_owned(),
         (n, false) => format!("Sent {n} books' progress to Pagebound"),
@@ -486,6 +538,15 @@ fn sync(review: bool) -> Result<String, String> {
             format!("Sent {sent_days} days of reading in {n} {} to Pagebound", if n == 1 { "book" } else { "books" })
         }
     };
+    if sent_books > 0 && finished_books > 0 {
+        summary.push_str(&format!(", and marked {finished_books} finished"));
+    }
+    if waiting > 0 {
+        let books =
+            if waiting == 1 { "1 finished book waits".to_owned() } else { format!("{waiting} finished books wait") };
+        summary.push_str(&format!("; {books} to be marked finished (Review and Sync…)"));
+        log::info(format!("{books} for Review and Sync… to be marked finished"));
+    }
     if !problems.is_empty() {
         summary.push_str(&format!("; {} failed (see the plugin's log)", problems.len()));
     }
@@ -517,15 +578,19 @@ fn ask(pending: &[Pending], unknown: usize) -> Result<Option<(Vec<u32>, bool)>, 
             let days: Vec<String> =
                 book.days.iter().map(|d| format!("{} {}%", plan::short_date(d.day), d.percent.floor())).collect();
             let unshelved = book.remote.shelved.is_none();
-            let note = match &book.remote.shelved {
-                None => "Adds to Currently Reading",
-                Some(s) if s.status != "current" || s.reading.is_none() => "Moves to Currently Reading",
-                Some(_) => "",
+            let note = match (&book.remote.shelved, book.finish) {
+                (None, Some(day)) => format!("Adds it, finished {}", plan::short_date(day)),
+                (_, Some(day)) => format!("Marks finished {}", plan::short_date(day)),
+                (None, None) => "Adds to Currently Reading".to_owned(),
+                (Some(s), None) if s.status != "current" || s.reading.is_none() => {
+                    "Moves to Currently Reading".to_owned()
+                }
+                (Some(_), None) => String::new(),
             };
             let read = book.days.last().is_some_and(|d| d.percent >= 99.0);
             SelectItem {
-                subtitle: days.join(" · "),
-                note: note.into(),
+                subtitle: if days.is_empty() { "Pagebound has it at the end".to_owned() } else { days.join(" · ") },
+                note,
                 selected: !held(book.document) && !(unshelved && read),
                 ..ui::item(book.title.clone())
             }
@@ -562,9 +627,10 @@ fn held(document: u64) -> bool {
     settings::get(&format!("hold.{document}")).is_some()
 }
 
-/// Send a book's days, oldest first; how many went. What's sent is
+/// Send a book's days, oldest first, and then finish it where that's
+/// wanted; how many days went, and whether it was finished. What's sent is
 /// remembered day by day, so a failure partway doesn't send a day twice.
-fn send_book(session: &Session, book: &Pending, each: bool, today: i64) -> Result<usize, String> {
+fn send_book(session: &Session, book: &Pending, each: bool, today: i64) -> Result<(usize, bool), String> {
     let mut remote = book.remote.clone();
     let reading = remote.shelved.as_ref().is_some_and(|s| s.status == "current" && s.reading.is_some());
     if !reading {
@@ -602,7 +668,21 @@ fn send_book(session: &Session, book: &Pending, each: bool, today: i64) -> Resul
             &Sent { day: day.day, percent: day.percent.floor() as u32 }.write(),
         )?;
     }
-    Ok(days.len())
+    let Some(finished) = book.finish else { return Ok((days.len(), false)) };
+    // As Pagebound has it now: reaching the end may have finished it there already.
+    let remote = if days.is_empty() { remote } else { session.book(&book.uuid)? };
+    let shelved = remote.shelved.as_ref().ok_or("Pagebound doesn't have it on a shelf")?;
+    let moved = shelved.status != "finished";
+    if moved {
+        session.done(
+            "PUT",
+            &format!("/api/v1/user_books/{}", plan::encode(&shelved.key)),
+            &plan::finish_reading(shelved, book.began, today, finished),
+            "Marking it finished",
+        )?;
+    }
+    settle(book.document);
+    Ok((days.len(), moved))
 }
 
 magnitide_plugin_sdk::export_library_action!(Pagebound);

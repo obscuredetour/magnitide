@@ -186,6 +186,9 @@ pub struct LoggedBook {
     pub authors: Vec<String>,
     pub percent: Option<u8>,
     pub left_secs: Option<u32>,
+    /// Where it stands, and for a finished book when it was (seconds since the epoch).
+    pub status: Option<magnitide_core::readlog::ReadStatus>,
+    pub finished: Option<i64>,
 }
 
 /// What kind of plugin, by the world it implements.
@@ -1582,6 +1585,15 @@ impl reading::Host for State {
                 authors: b.authors,
                 percent: b.percent,
                 left_secs: b.left_secs,
+                status: b.status.map(|s| {
+                    use magnitide_core::readlog::ReadStatus;
+                    match s {
+                        ReadStatus::Reading => reading::ReadStatus::Reading,
+                        ReadStatus::Finished => reading::ReadStatus::Finished,
+                        ReadStatus::OnHold => reading::ReadStatus::OnHold,
+                    }
+                }),
+                finished: b.finished,
             })
             .collect())
     }

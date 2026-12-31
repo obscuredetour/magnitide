@@ -133,6 +133,14 @@ interface secrets {
 /// it holds reading of books the open library doesn't have. Needs the
 /// `reading-log` capability. Nothing here writes.
 interface reading {
+    /// Where a book stands.
+    enum read-status {
+        reading,
+        finished,
+        /// Put aside.
+        on-hold,
+    }
+
     /// A book with reading in the log.
     record logged-book {
         /// Names it in `session.document`.
@@ -146,6 +154,15 @@ interface reading {
         percent: option<u8>,
         /// How long the reader reckons the rest will take, where it does.
         left-secs: option<u32>,
+        /// Where it stands: as the user said, else as the reader says,
+        /// where either does.
+        status: option<read-status>,
+        /// When it was finished (seconds since 1970), for a finished book:
+        /// as the user said, else as the reader says, else when it was
+        /// last read. A sitting never ends at a book's very end (a reader
+        /// notes the top of the page it's on), so this is how to tell a
+        /// book read through from one left a page short.
+        finished: option<s64>,
     }
 
     /// One sitting with one book.

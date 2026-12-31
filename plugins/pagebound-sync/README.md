@@ -5,7 +5,8 @@ each book's progress, a day at a time, from Magnitide's reading log. A
 library action on the plugin API (0.2: `reading`, `secrets`, a trigger).
 
 **Tried against one real account, in part.** Signing in, matching books,
-reading where a book stands and sending a day's progress work. An update
+reading where a book stands, sending a day's progress and moving a book
+to Finished work (reaching 100% doesn't finish one there by itself). An update
 with a past date and adding a book to a shelf are untried (see the open
 questions). The plugin's log (Settings › Plugins) has each call's status
 and what Pagebound said when it refused.
@@ -46,13 +47,24 @@ that percent is of Pagebound's edition, when it knows the length).
   the first day you read it; one you were interested in or had paused is
   moved there. A book that's Finished or Did Not Finish on Pagebound is
   left alone.
-- Nothing is marked finished, and no notes or reviews are posted.
+- A book the reading log says is finished (the e-reader said so, or you
+  did in Magnitide) ends at 100% on the day it was finished. A sitting
+  never gets there by itself: a reader notes the top of the page it's on,
+  so the last page reads as 99%.
+- That book is then moved to Finished on Pagebound, dated the day it was
+  finished, which also counts it towards that year's goal. Review lists it
+  as "Marks finished"; Sync Now finishes books by itself only once you've
+  let one through at a review. A book that's already as far along on
+  Pagebound is only finished if it's in Currently Reading there.
+- No notes or reviews are posted.
 
 Kept in the plugin's settings: your email, which Pagebound book each of
 the log's books is, how far each was last sent, and your choices. Also,
 for a book Pagebound had nothing to gain from (it's as far along there, or
 finished), where the log had it then: by itself the plugin doesn't ask
 about that book again until it's read further. Review and Sync… always asks.
+And which finished books are settled: moved to Finished by the plugin, or
+found Finished or Did Not Finish there already.
 
 ## Open questions
 
@@ -63,17 +75,6 @@ Things only a real account will answer:
 - Whether `no_broadcast` keeps an update out of the feed.
 - What `format` a new book should have (ShelfSync sends `print`; this does
   too).
-
-## Not yet
-
-- Finishing a book. Pagebound's Finished shelf and its date are yours to
-  set by hand, and the plugin leaves a finished book alone. Magnitide's
-  reading log knows when a book was finished (as the e-reader says, or as
-  you said), but the plugin API doesn't pass that on yet (`reading`'s
-  `logged-book` has no status or finished date). With it, the plugin could
-  mark a book finished on the day you finished it, where Pagebound doesn't
-  already say. That call is untried, and it makes two places that say when
-  a book was finished, so it wants asking first at a review.
 
 ## Thanks
 

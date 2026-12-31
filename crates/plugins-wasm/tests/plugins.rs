@@ -565,6 +565,8 @@ impl magnitide_plugins_wasm::LibraryAccess for FakeLibrary {
             authors: vec![],
             percent: Some(percent),
             left_secs: None,
+            status: None,
+            finished: None,
         };
         Ok(vec![book(10, Some(1), "Dune", 40), book(11, None, "Solaris", 5)])
     }

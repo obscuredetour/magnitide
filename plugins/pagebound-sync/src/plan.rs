@@ -31,6 +31,20 @@ pub fn day_ends(sittings: &[(i64, Option<f64>)]) -> Vec<DayEnd> {
     days
 }
 
+/// The days of a book that was finished on `finished`: that day ends at the
+/// book's end. A sitting never does (a reader notes the top of the page it's
+/// on, so the last page reads as 99%), and it's the reader's or the user's
+/// word that the book was read through. Not when it was read again since:
+/// then the days are of that reading.
+pub fn finished_on(mut days: Vec<DayEnd>, finished: i64) -> Vec<DayEnd> {
+    match days.last_mut() {
+        Some(last) if last.day == finished => last.percent = 100.0,
+        Some(last) if last.day > finished => {}
+        _ => days.push(DayEnd { day: finished, percent: 100.0 }),
+    }
+    days
+}
+
 /// What was last sent for a book, as its setting is written: `day:percent`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sent {
@@ -245,6 +259,17 @@ pub fn start_reading(book: &Value, began: i64, today: i64) -> Value {
 /// `PUT /api/v1/user_books/<key>`: move a book the user was interested in or
 /// had paused to Currently Reading, with everything else as it was.
 pub fn resume_reading(shelved: &Shelved, began: i64, today: i64) -> Value {
+    shelve(shelved, began, today, None)
+}
+
+/// `PUT /api/v1/user_books/<key>`: move a book being read to Finished, on
+/// the day it was. As Pagebound's own page does, that counts it towards
+/// that year's reading goal.
+pub fn finish_reading(shelved: &Shelved, began: i64, today: i64, finished: i64) -> Value {
+    shelve(shelved, began, today, Some(finished))
+}
+
+fn shelve(shelved: &Shelved, began: i64, today: i64, finished: Option<i64>) -> Value {
     let u = &shelved.raw;
     let reading = &u["current_reading_instance"];
     let either = |name: &str| Some(&reading[name]).filter(|v| !v.is_null()).unwrap_or(&u[name]).clone();
@@ -266,11 +291,17 @@ pub fn resume_reading(shelved: &Shelved, began: i64, today: i64) -> Value {
     json!({
         "user_book": { "owned": u["owned"] == json!(true), "muted": u["muted"] == json!(true) },
         "shelf_ids": shelves,
-        "status": "current",
+        "status": if finished.is_some() { "finished" } else { "current" },
         "date": Some(&u["date_added"]).filter(|d| !d.is_null()).cloned().unwrap_or_else(|| date(today).into()),
         "started_reading_at": on("started_reading_at_date", "started_reading_at").unwrap_or_else(|| date(began)),
-        "finished_reading_at": on("finished_reading_at_date", "finished_reading_at").unwrap_or_else(|| date(today)),
-        "challenge_year": either("challenge_year"),
+        "finished_reading_at": match finished {
+            Some(day) => date(day),
+            None => on("finished_reading_at_date", "finished_reading_at").unwrap_or_else(|| date(today)),
+        },
+        "challenge_year": match finished {
+            Some(day) => civil(day).0.into(),
+            None => either("challenge_year"),
+        },
         "format": Some(either("format")).filter(|f| !f.is_null()).unwrap_or_else(|| "print".into()),
         "tracking_mode": Some(either("tracking_mode")).filter(|f| !f.is_null()).unwrap_or_else(|| "pages".into()),
         "total_page_count": "",
@@ -432,6 +463,30 @@ mod tests {
         assert_eq!(resume["started_reading_at"], json!("12/1/2026"));
         assert_eq!(resume["format"], json!("ebook"));
         assert_eq!(resume["date"], json!("2026-11-30"));
+
+        // Finished: on the day it was, towards that year's goal, the rest as it was.
+        let finish = finish_reading(&shelved, 20_780, 20_819, 20_818);
+        assert_eq!(finish["status"], json!("finished"));
+        assert_eq!(finish["finished_reading_at"], json!("12/31/2026"));
+        assert_eq!(finish["challenge_year"], json!(2026));
+        assert_eq!(finish["started_reading_at"], json!("12/1/2026"));
+        assert_eq!(finish["shelf_ids"], json!([3]));
+        assert_eq!(finish["format"], json!("ebook"));
+    }
+
+    #[test]
+    fn the_day_a_book_was_finished_ends_at_its_end() {
+        let day = |day, percent| DayEnd { day, percent };
+        // The last sitting stopped at the top of the last page.
+        assert_eq!(finished_on(vec![day(10, 97.0), day(11, 99.0)], 11), [day(10, 97.0), day(11, 100.0)]);
+        // Said to be finished on a later day, or with no sitting that says how far it got.
+        assert_eq!(finished_on(vec![day(10, 97.0)], 12), [day(10, 97.0), day(12, 100.0)]);
+        assert_eq!(finished_on(vec![], 12), [day(12, 100.0)]);
+        // Read again since: those days are the new reading's.
+        assert_eq!(finished_on(vec![day(10, 99.0), day(20, 5.0)], 10), [day(10, 99.0), day(20, 5.0)]);
+        // What goes is the whole book: the last page of the edition's length.
+        let sent = Sent { day: 11, percent: 99 };
+        assert_eq!(to_send(&finished_on(vec![day(11, 99.0)], 11), Some(sent), 99), [day(11, 100.0)]);
     }
 
     #[test]

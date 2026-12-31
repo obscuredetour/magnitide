@@ -185,7 +185,7 @@ pub mod secrets {
 /// `reading-log` capability; library actions only).
 pub mod reading {
     pub use crate::library_action_bindings::magnitide::plugin::reading::{
-        LoggedBook, Session, books, sessions, utc_offset,
+        LoggedBook, ReadStatus, Session, books, sessions, utc_offset,
     };
 
     /// The day a moment falls on for the user, as days since 1970-01-01 in
