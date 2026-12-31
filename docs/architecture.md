@@ -318,7 +318,11 @@ one thing it writes is KOReader reading positions, in their own database.
   highlights of, the stored ones from that device that it didn't bring are
   deleted; a book it brings none of keeps what it had. The UI has all of
   yours at once (the `highlights` command) and finds a library book's
-  through the log's own matching of documents to books.
+  through the log's own matching of documents to books. A search's
+  `highlights:` is the one term the catalog can't answer from a book:
+  `Query::matches_marked` takes the book's passages and notes from whoever
+  runs it, and `list_books` reads yours from the log when the search asks
+  (`reading_log::marked`). The server and plugins hand none over.
 - tiny_http with four worker threads. The address shown comes from the
   network adapters, skipping VPN tunnels and virtual adapters (point-to-point,
   /32, or tunnel-like names): with a VPN up, the default route's address is

@@ -16,7 +16,7 @@ import {
   type ReadingLogData,
   type ReadingSession,
 } from './api';
-import { editRevision, library } from './library';
+import { editRevision, library, query, refresh } from './library';
 import { toast } from './toast';
 import { plural } from './writeback';
 
@@ -35,6 +35,8 @@ const [theirs, setTheirs] = createSignal<ReadingLogData>(EMPTY);
 
 /** The passages you marked in your books and what you wrote about them, each book's in the order they come in it. */
 const [marked, setMarked] = createSignal<Highlight[]>([]);
+/** And someone else's, while the Reading page shows their log. */
+const [theirMarked, setTheirMarked] = createSignal<Highlight[]>([]);
 
 /** Everyone the log keeps reading for: you first (see Settings › Library Server). */
 const [readers, setReaders] = createSignal<Reader[]>([]);
@@ -61,10 +63,11 @@ export async function refreshReadingLog(): Promise<void> {
     const everyone = await api.readers();
     // Someone removed in Settings is no longer there to show.
     const whose = everyone.some((r) => r.id === logReader()) ? logReader() : LOCAL_READER;
-    const [yours, others, passages] = await Promise.all([
+    const [yours, others, passages, theirPassages] = await Promise.all([
       api.readingLog(),
       whose === LOCAL_READER ? EMPTY : api.readingLog(whose),
       api.highlights(),
+      whose === LOCAL_READER ? [] : api.highlights(whose),
     ]);
     if (run !== seq) return;
     batch(() => {
@@ -73,6 +76,7 @@ export async function refreshReadingLog(): Promise<void> {
       setMine(yours);
       setTheirs(others);
       setMarked(passages);
+      setTheirMarked(theirPassages);
     });
   } catch (err) {
     console.warn('reading log:', errorMessage(err));
@@ -85,13 +89,18 @@ export function showReader(reader: number): void {
     setLogReader(reader);
     // Not the last reader's under this one's name while theirs is fetched.
     setTheirs(EMPTY);
+    setTheirMarked([]);
   });
   void refreshReadingLog();
 }
 
 /** Follow the log: fetched when the library changes (its books are matched to it), and as devices bring more. */
 export function watchReadingLog(): void {
-  void onReadingLogChanged(() => void refreshReadingLog());
+  void onReadingLogChanged(() => {
+    void refreshReadingLog();
+    // A list narrowed by what's highlighted is narrowed by the log.
+    if (/(^|[\s-])highlights?:/i.test(query())) void refresh();
+  });
   createRoot(() => {
     createEffect(on([library, editRevision], () => void refreshReadingLog()));
   });
@@ -527,8 +536,34 @@ export function bookHighlights(books: LoggedBook[], all: Highlight[], bookId: nu
   return found;
 }
 
+/** How many of the open library's books you've marked passages in: what `highlights:` finds. */
+export function highlightedBooks(): number {
+  const marked_in = new Set(marked().map((h) => h.document));
+  return new Set(mine().books.flatMap((b) => (b.bookId != null && marked_in.has(b.id) ? [b.bookId] : []))).size;
+}
+
 /** Your highlights in a library book (see `bookHighlights`). */
 export const highlightsOf = (bookId: number) => bookHighlights(mine().books, marked(), bookId);
+
+export type RecentHighlight = { highlight: Highlight; book: LoggedBook };
+
+/**
+ * The passages marked last, the newest first, each with the book it's in.
+ * One made while its e-reader's clock was unset has no time to go by, and
+ * is left out.
+ */
+export function recentHighlights(books: LoggedBook[], all: Highlight[], count: number): RecentHighlight[] {
+  const byId = new Map(books.map((b) => [b.id, b]));
+  return all
+    .filter((h) => h.made != null && byId.has(h.document))
+    .sort((a, b) => b.made! - a.made! || b.id - a.id)
+    .slice(0, count)
+    .map((highlight) => ({ highlight, book: byId.get(highlight.document)! }));
+}
+
+/** The passages marked last in the log the Reading page shows (see `recentHighlights`). */
+export const logRecentHighlights = (count: number) =>
+  recentHighlights(readingLog().books, logReader() === LOCAL_READER ? marked() : theirMarked(), count);
 
 /**
  * A passage as it's shown: an e-reader hands over a stretch of several

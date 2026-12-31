@@ -21,7 +21,9 @@ import {
   logDays,
   logReader,
   logReadings,
+  logRecentHighlights,
   logYear,
+  passageText,
   readers,
   readingLog,
   rhythm,
@@ -202,6 +204,70 @@ function CurrentlyReading() {
         </ul>
       </Show>
     </section>
+  );
+}
+
+/** Passages the Recent Highlights card shows. */
+const RECENT = 2;
+
+/**
+ * The passages marked last, newest first: each cut short, with what was
+ * written about it, and the book and chapter it's in. The book's details
+ * have it whole, with the rest of the book's.
+ */
+function RecentHighlights() {
+  const recent = createMemo(() => logRecentHighlights(RECENT));
+  /** "today", "yesterday", "20 Dec", or with its year once that isn't this one. */
+  const made = (secs: number) => {
+    const day = dayOf(secs);
+    return day.slice(0, 4) === today().slice(0, 4)
+      ? when(secs)
+      : dayLabel(day, { day: 'numeric', month: 'short', year: 'numeric' });
+  };
+  return (
+    <Show when={recent().length}>
+      <section class={card}>
+        <h3 class={cardTitle}>Recent Highlights</h3>
+        <ul class="grid gap-x-6 gap-y-5 max-[820px]:grid-cols-1" classList={{ 'grid-cols-2': recent().length > 1 }}>
+          <For each={recent()}>
+            {(r) => (
+              <li class="flex min-w-0 flex-col border-l-2 border-accent/60 pl-3">
+                <Show when={r.highlight.text}>
+                  <p class="line-clamp-5 font-serif text-sm/[1.6] whitespace-pre-line select-text">
+                    {passageText(r.highlight.text)}
+                  </p>
+                </Show>
+                <Show when={r.highlight.note}>
+                  {(note) => (
+                    <p class="mt-1.5 line-clamp-2 text-xs/[1.5] select-text">
+                      <span class="font-semibold">Note</span> {note()}
+                    </p>
+                  )}
+                </Show>
+                {/* Under the longer of the two passages, the books line up. */}
+                <div class="mt-auto flex items-center gap-2.5 pt-3">
+                  <Thumb book={r.book} class="h-9 w-6" />
+                  <div class="min-w-0 flex-1">
+                    <p class="truncate text-sm">
+                      <Title bookId={r.book.bookId} title={r.book.title} />
+                    </p>
+                    <p class="truncate text-xs text-muted">
+                      {[
+                        r.highlight.chapter,
+                        r.highlight.made != null ? made(r.highlight.made) : '',
+                        r.book.bookId == null ? 'not in this library' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
+                  </div>
+                </div>
+              </li>
+            )}
+          </For>
+        </ul>
+      </section>
+    </Show>
   );
 }
 
@@ -708,6 +774,8 @@ export function ReadingPage() {
               <Week />
             </div>
           </div>
+
+          <RecentHighlights />
 
           <section class={card}>
             <h3 class={cardTitle}>{logYear()}</h3>

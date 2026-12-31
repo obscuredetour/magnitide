@@ -7,6 +7,11 @@
 //! value matches any value at all, so `tags:` finds tagged books and
 //! `-tags:` the rest. `rating:` takes whole stars: `rating:4`, `rating:4.5`.
 //!
+//! `highlights:` is of what isn't the library's to know: the passages
+//! someone marked in a book and their notes on them, which whoever runs the
+//! search hands over book by book ([`Query::matches_marked`]). Where none
+//! are, no book has any.
+//!
 //! Not implemented (yet): OR/parentheses, regex `~`, relational operators on
 //! numbers and dates, accent folding.
 
@@ -43,6 +48,7 @@ enum Field {
     Rating,
     Cover,
     Published,
+    Highlights,
     Custom(String),
 }
 
@@ -62,6 +68,7 @@ impl Field {
             "rating" | "ratings" => Self::Rating,
             "cover" => Self::Cover,
             "published" | "pubdate" => Self::Published,
+            "highlight" | "highlights" => Self::Highlights,
             n if n.starts_with('#') && n.len() > 1 => Self::Custom(n.to_owned()),
             other => bail!("unknown search field {other:?}"),
         })
@@ -92,12 +99,23 @@ impl Query {
     }
 
     pub fn matches(&self, book: &Book) -> bool {
-        self.terms.iter().all(|t| t.matches(book) != t.negate)
+        self.matches_marked(book, &[])
+    }
+
+    /// As [`Query::matches`], of a book with these passages marked in it
+    /// and notes written on them: what `highlights:` goes by.
+    pub fn matches_marked(&self, book: &Book, marked: &[String]) -> bool {
+        self.terms.iter().all(|t| t.matches(book, marked) != t.negate)
+    }
+
+    /// Whether it asks anything of books' highlights, which are then worth fetching.
+    pub fn asks_of_highlights(&self) -> bool {
+        self.terms.iter().any(|t| t.field == Some(Field::Highlights))
     }
 }
 
 impl Term {
-    fn matches(&self, b: &Book) -> bool {
+    fn matches(&self, b: &Book, marked: &[String]) -> bool {
         let hit = |s: &str| {
             let s = s.to_lowercase();
             if self.exact { s == self.needle } else { s.contains(&self.needle) }
@@ -129,6 +147,10 @@ impl Term {
                 .stars()
                 .is_some_and(|s| self.needle.is_empty() || crate::model::format_number(s.into(), None) == self.needle),
             Some(Field::Custom(k)) => b.custom.get(k).is_some_and(|v| hit(&v.to_string())),
+            // A passage or a note with the words in it; `highlights:` is any at all.
+            Some(Field::Highlights) => any(marked),
+            // Not what's marked in it: a word would find books by what
+            // someone underlined in them.
             None => {
                 hit(&b.title)
                     || any(&b.authors)
@@ -210,6 +232,25 @@ mod tests {
         assert!(finds("identifier:=isbn") && finds("identifier:isbn:97") && !finds("identifier:=isb"));
         let unrated = Book::default();
         assert!(!Query::parse("rating:").unwrap().matches(&unrated));
+    }
+
+    #[test]
+    fn highlights_are_searched_where_they_are_handed_over() {
+        let b = Book { title: "The Tainted Cup".into(), ..Default::default() };
+        let marked = ["The towers of justice are built one brick at a time.".to_owned(), "a thought".to_owned()];
+        let finds = |q: &str, marked: &[String]| Query::parse(q).unwrap().matches_marked(&b, marked);
+        assert!(finds("highlights:", &marked) && !finds("-highlights:", &marked));
+        assert!(finds("highlight:JUSTICE", &marked) && finds(r#"highlights:"a thought""#, &marked));
+        assert!(!finds("highlights:cynicism", &marked) && finds("-highlights:cynicism", &marked));
+        assert!(finds(r#"highlights:"one brick" cup"#, &marked));
+        // A word on its own isn't looked for in them.
+        assert!(!finds("justice", &marked));
+        // A book with none, and anywhere none are known.
+        assert!(!finds("highlights:", &[]) && finds("-highlights:", &[]));
+        assert!(!Query::parse("highlights:").unwrap().matches(&b));
+
+        assert!(Query::parse("tag:x -highlights:").unwrap().asks_of_highlights());
+        assert!(!Query::parse("tag:highlights").unwrap().asks_of_highlights());
     }
 
     #[test]

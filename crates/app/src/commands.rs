@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -877,6 +877,7 @@ fn raw_value(v: &CustomValue) -> String {
 /// direction when omitted), or by the custom field `field` ("pages") if given.
 #[tauri::command]
 pub async fn list_books(
+    app: AppHandle,
     state: State<'_, AppState>,
     query: String,
     sort: SortKey,
@@ -886,8 +887,21 @@ pub async fn list_books(
     let lib = state.current().ok_or("No library is open")?;
     let query = query.trim();
     let query = (!query.is_empty()).then(|| Query::parse(query)).transpose().map_err(|e| e.to_string())?;
+    // What you've marked in the books is the reading log's to say, not the
+    // library's: fetched when the search asks (`highlights:`).
+    let marked = if query.as_ref().is_some_and(Query::asks_of_highlights) {
+        let lib = lib.clone();
+        let read = tauri::async_runtime::spawn_blocking(move || crate::reading_log::marked(&app, &lib));
+        read.await.map_err(|e| e.to_string())?.unwrap_or_else(|e| {
+            eprintln!("search: highlights: {e}");
+            HashMap::new()
+        })
+    } else {
+        HashMap::new()
+    };
+    let marked_in = |b: &Book| marked.get(&b.id).map_or(&[][..], Vec::as_slice);
     let mut books: Vec<&Book> =
-        lib.catalog.books.iter().filter(|b| query.as_ref().is_none_or(|q| q.matches(b))).collect();
+        lib.catalog.books.iter().filter(|b| query.as_ref().is_none_or(|q| q.matches_marked(b, marked_in(b)))).collect();
     let column = field.as_deref().and_then(|f| lib.catalog.custom_columns.iter().find(|c| c.label == f));
     match column {
         Some(c) => {

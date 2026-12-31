@@ -193,6 +193,49 @@ pub fn statistics_received(app: &AppHandle, user: &str, file: &Path) {
     }
 }
 
+/// The book of `lib`'s each of the log's `documents` is, if any (in their order).
+fn library_books(
+    documents: &[readlog::StoredDocument],
+    lib: &crate::Loaded,
+) -> magnitide_core::Result<Vec<Option<i64>>> {
+    let fingerprints = match &lib.native {
+        Some(native) => native.lock().unwrap_or_else(|e| e.into_inner()).fingerprints()?,
+        None => HashMap::new(),
+    };
+    Ok(readlog::match_books(documents, &fingerprints, &lib.catalog))
+}
+
+/// The passages you marked in `lib`'s books and your notes on them, by the
+/// book: what a search's `highlights:` goes by. Yours, as the library's
+/// list is. Blocking.
+pub fn marked(app: &AppHandle, lib: &crate::Loaded) -> Result<HashMap<i64, Vec<String>>, String> {
+    let path = log_path(app)?;
+    let mut marked: HashMap<i64, Vec<String>> = HashMap::new();
+    if !path.is_file() {
+        return Ok(marked);
+    }
+    let read = || -> magnitide_core::Result<_> {
+        let log = ReadingLog::open(&path)?;
+        let highlights = log.highlights(LOCAL_READER)?;
+        if highlights.is_empty() {
+            return Ok((highlights, HashMap::new()));
+        }
+        let documents = log.documents(LOCAL_READER)?;
+        let books = library_books(&documents, lib)?;
+        let books: HashMap<i64, i64> = documents.iter().zip(books).filter_map(|(d, b)| Some((d.id, b?))).collect();
+        Ok((highlights, books))
+    };
+    let (highlights, books) = read().map_err(|e| e.to_string())?;
+    for h in highlights {
+        let Some(&book) = books.get(&h.document) else { continue };
+        let of = marked.entry(book).or_default();
+        of.extend([Some(h.text), h.note].into_iter().flatten().filter(|s| !s.trim().is_empty()));
+    }
+    // One with nothing to it is no highlight.
+    marked.retain(|_, of| !of.is_empty());
+    Ok(marked)
+}
+
 /// `reader`'s books in the log, matched to `lib`'s where there's one, and
 /// their sessions.
 fn read(path: &Path, reader: ReaderId, lib: Option<&crate::Loaded>) -> magnitide_core::Result<ReadingLogData> {
@@ -202,13 +245,7 @@ fn read(path: &Path, reader: ReaderId, lib: Option<&crate::Loaded>) -> magnitide
     let log = ReadingLog::open(path)?;
     let documents = log.documents(reader)?;
     let matched = match lib {
-        Some(lib) => {
-            let fingerprints = match &lib.native {
-                Some(native) => native.lock().unwrap_or_else(|e| e.into_inner()).fingerprints()?,
-                None => HashMap::new(),
-            };
-            readlog::match_books(&documents, &fingerprints, &lib.catalog)
-        }
+        Some(lib) => library_books(&documents, lib)?,
         None => vec![None; documents.len()],
     };
     let books = documents

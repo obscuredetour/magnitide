@@ -4,6 +4,7 @@ import Building from 'lucide-solid/icons/building';
 import ChevronRight from 'lucide-solid/icons/chevron-right';
 import CircleDashed from 'lucide-solid/icons/circle-dashed';
 import FileText from 'lucide-solid/icons/file-text';
+import Highlighter from 'lucide-solid/icons/highlighter';
 import Languages from 'lucide-solid/icons/languages';
 import Layers from 'lucide-solid/icons/layers';
 import PanelRightOpen from 'lucide-solid/icons/panel-right-open';
@@ -19,6 +20,7 @@ import {
   expanded,
   type FacetKey,
   facets,
+  HIGHLIGHTS_QUERY,
   isActive,
   missing,
   missingLabel,
@@ -31,6 +33,7 @@ import {
   toggleSearch,
   valueQuery,
 } from '../browse';
+import { highlightedBooks } from '../readingLog';
 import { Icon } from './Icon';
 import { ContextMenu, MenuItem, MenuSeparator } from './Menu';
 
@@ -69,6 +72,7 @@ export function Browse() {
           />
         )}
       </For>
+      <Highlighted />
       <Missing />
       <Show when={menu()}>
         {(m) => (
@@ -83,6 +87,33 @@ export function Browse() {
         )}
       </Show>
     </div>
+  );
+}
+
+/**
+ * The books you've marked passages in, as a filter to them. They're the
+ * reading log's to know, not the library's, so there's nothing to open:
+ * the row is there once any book has one.
+ */
+function Highlighted() {
+  const count = createMemo(highlightedBooks);
+  return (
+    <Show when={count()}>
+      <button
+        class="flex h-7 w-full cursor-default items-center gap-1 rounded-control pr-1 pl-1 text-left text-sm outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-focus aria-[current=true]:bg-highlight aria-[current=true]:text-accent"
+        aria-current={isActive(HIGHLIGHTS_QUERY)}
+        title="Books you’ve highlighted passages in"
+        onClick={() => toggleSearch(HIGHLIGHTS_QUERY)}
+      >
+        <span class="flex min-w-0 flex-1 items-center gap-2">
+          {/* Where the other rows have the arrow that opens them. */}
+          <span class="w-3 flex-none" />
+          <Icon of={Highlighter} class="flex-none text-muted" />
+          <span class="min-w-0 flex-1 truncate">Highlights</span>
+        </span>
+        <span class="min-w-6 px-1 text-right text-xs text-faint tabular-nums">{count().toLocaleString()}</span>
+      </button>
+    </Show>
   );
 }
 

@@ -80,6 +80,9 @@ export const missingLabel = (field: string): string => MISSING_LABELS[field] ?? 
 /** The search for books that lack this detail. */
 export const missingQuery = (field: string): string => `-${field}:`;
 
+/** The search for books you've marked passages in (`highlights:justice` for those with the word in one). */
+export const HIGHLIGHTS_QUERY = 'highlights:';
+
 /** Whether this exact search is the one showing. */
 export const isActive = (q: string): boolean => query().trim() === q;
 
