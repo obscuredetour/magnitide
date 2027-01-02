@@ -36,6 +36,8 @@ import { primaryButton, secondaryButton, smallButton } from '../buttons';
 import { keys } from '../keys';
 import { widthFlags } from '../widths';
 import { backdropDismiss } from '../backdrop';
+import { nextAfter, sameSeries } from '../seriesNext';
+import { plural } from '../writeback';
 
 const input =
   'h-8 w-full rounded-control border border-line bg-field px-2.5 outline-none select-text focus:border-focus focus:ring-3 focus:ring-focus/20 disabled:opacity-50';
@@ -173,6 +175,7 @@ export function EditDialog(props: { editing: Editing }) {
     }
     if (a.authors) setAuthors(joinAuthors(a.authors));
     if (a.series) {
+      if (a.series.index != null) setNumbered(true);
       setForm('series', a.series.name);
       setForm('seriesIndex', a.series.index ?? 1);
     }
@@ -202,6 +205,38 @@ export function EditDialog(props: { editing: Editing }) {
   };
   // Existing names for autocomplete; the form works without them.
   const [names] = createResource(() => api.nameLists().catch(() => null));
+
+  // Put in a series the library has, a book that was in none gets the number after
+  // its last one, until a number is typed. One moved from another series keeps its
+  // number (it may only be the name that was wrong) and is offered the next.
+  const firstSeries = form.series?.trim() || null;
+  const [numbered, setNumbered] = createSignal(false);
+  const [found] = createResource(
+    () => {
+      const typed = form.series?.trim();
+      if (!typed || sameSeries(typed, firstSeries)) return null;
+      return names()?.series.find((s) => sameSeries(s, typed)) ?? null;
+    },
+    (name) =>
+      api
+        .listBooks('', 'series', 'asc', null)
+        .then((rows) => nextAfter(name, rows, [id]))
+        .catch(() => null),
+  );
+  // (A resource keeps its last value, so only while it's still this series'.)
+  const nextInSeries = () => {
+    const n = found();
+    return n && sameSeries(n.name, form.series) && !sameSeries(n.name, firstSeries) ? n : null;
+  };
+  createEffect(
+    on(
+      () => nextInSeries()?.number,
+      (number) => {
+        if (!firstSeries && !numbered() && form.seriesEnd == null) setForm('seriesIndex', number ?? 1);
+      },
+      { defer: true },
+    ),
+  );
 
   // A comic: marked as one (#comic), or in a comic format and not marked otherwise.
   // Ticked, the comic fields show (issue, volume, artists, …).
@@ -513,11 +548,31 @@ export function EditDialog(props: { editing: Editing }) {
                   end={form.seriesEnd}
                   disabled={!form.series}
                   onChange={(start, end) => {
+                    setNumbered(true);
                     setForm('seriesIndex', start);
                     setForm('seriesEnd', end);
                   }}
                 />
               </Field>
+              <Show when={nextInSeries()}>
+                {(n) => (
+                  <p class="col-span-2 -mt-1.5 text-[11px] text-faint">
+                    {plural(n().books, 'book', 'books')} in it already.{' '}
+                    <Show when={form.seriesIndex !== n().number} fallback={`This is number ${n().number}.`}>
+                      <button
+                        type="button"
+                        class="cursor-pointer text-link hover:underline"
+                        onClick={() => {
+                          setNumbered(true);
+                          setForm('seriesIndex', n().number);
+                        }}
+                      >
+                        Use the next number, {n().number}
+                      </button>
+                    </Show>
+                  </p>
+                )}
+              </Show>
               <Show when={form.series}>
                 <div class="col-span-2 -mt-1.5 space-y-2">
                   <For each={form.moreSeries}>
