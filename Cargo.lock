@@ -3136,6 +3136,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "ts-rs",
+ "unicode-normalization",
  "uuid",
  "zip 8.6.0",
 ]

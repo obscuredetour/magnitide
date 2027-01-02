@@ -4,7 +4,7 @@
 //! library is open, so it follows library switches and edits. A Kindle that
 //! connects gets back the cover thumbnails it lost for library books.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,18 +75,26 @@ pub fn watch(app: AppHandle) {
     std::thread::Builder::new()
         .name("device-watcher".into())
         .spawn(move || {
+            let mut series_due = Vec::new();
             loop {
-                update(&app);
+                update(&app, &mut series_due);
                 std::thread::sleep(POLL);
             }
         })
         .expect("spawning the device watcher");
 }
 
-/// Rescan if the set of connected devices changed.
-fn update(app: &AppHandle) {
+/// Rescan if the set of connected devices changed. `series_due`: Kobos whose
+/// series haven't been written since they connected (no library was open yet).
+fn update(app: &AppHandle, series_due: &mut Vec<PathBuf>) {
     let found = devices::connected();
     let state = app.state::<AppState>();
+    series_due.retain(|root| found.iter().any(|d| d.root == *root));
+    if state.current().is_some() {
+        for root in series_due.drain(..) {
+            write_series(app, &root);
+        }
+    }
     let current = state.devices();
     let unchanged = found.len() == current.len() && found.iter().all(|d| current.iter().any(|s| s.device == *d));
     if unchanged {
@@ -110,6 +118,8 @@ fn update(app: &AppHandle) {
     for scan in &fresh {
         crate::reading_log::device_connected(app, scan);
     }
+    // Written on the next round, when the UI has had the device to show.
+    series_due.extend(fresh.iter().filter(|s| s.device.kind == DeviceKind::Kobo).map(|s| s.device.root.clone()));
     // A Kindle that has been online may have deleted the covers of books it
     // didn't get from Amazon (calibre's workaround: put them back on connect).
     for scan in fresh.iter().filter(|s| s.device.kind == DeviceKind::Kindle) {
@@ -256,6 +266,9 @@ pub async fn send_to_device(
                 Ok(c) => report.collections = c,
                 Err(e) => report.warnings.push(format!("Shelves weren't written to the device: {e}")),
             }
+            if let Err(e) = sync_series(&app2, &scan.device.root) {
+                report.warnings.push(format!("Series weren't written to the device: {e}"));
+            }
         }
         report
     })
@@ -281,13 +294,33 @@ fn sync_shelves(app: &AppHandle, root: &Path) -> Result<Option<devices::collecti
     }
     let matches = devices::match_books(&scan, &lib.catalog, &lib.root);
     let plan = devices::collections::Plan::new(&shelf_books, &scan, &matches);
-    let backups = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join("device-backups")
-        .join(magnitide_core::paths::sanitize(&scan.device.name, 64));
-    Ok(Some(devices::collections::sync_kobo(root, &plan, &backups)))
+    Ok(Some(devices::collections::sync_kobo(root, &plan, &backups_dir(app, &scan)?)))
+}
+
+/// Where a device's own files are copied before they're changed.
+fn backups_dir(app: &AppHandle, scan: &Scan) -> Result<PathBuf, String> {
+    let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    Ok(cache.join("device-backups").join(magnitide_core::paths::sanitize(&scan.device.name, 64)))
+}
+
+/// Write the open library's series to a Kobo's database, for the books on it
+/// (and, for ones just sent, for when it imports them).
+fn sync_series(app: &AppHandle, root: &Path) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let Some(scan) = state.devices().into_iter().find(|s| s.device.root == root) else { return Ok(()) };
+    if scan.device.kind != DeviceKind::Kobo {
+        return Ok(());
+    }
+    let lib = state.current().ok_or("No library is open")?;
+    let matches = devices::match_books(&scan, &lib.catalog, &lib.root);
+    let plan = devices::series::Plan::new(&scan, &matches, &lib.catalog);
+    devices::series::sync(root, &plan, &backups_dir(app, &scan)?).map(|_| ())
+}
+
+fn write_series(app: &AppHandle, root: &Path) {
+    if let Err(e) = sync_series(app, root) {
+        eprintln!("writing series to {}: {e}", root.display());
+    }
 }
 
 /// Write the library's shelves to a connected Kobo now.
@@ -368,9 +401,14 @@ pub async fn import_from_device(
 pub async fn eject_device(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     let root = state.device(&id)?.device.root.clone();
     let target = root.clone();
-    tauri::async_runtime::spawn_blocking(move || devices::volumes::eject(&target))
-        .await
-        .map_err(|e| e.to_string())??;
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // Series edited while it was connected.
+        write_series(&app2, &target);
+        devices::volumes::eject(&target)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     state.set_devices(state.devices().into_iter().filter(|s| s.device.root != root).collect());
     let _ = app.emit(DEVICES_CHANGED_EVENT, ());
     Ok(())
