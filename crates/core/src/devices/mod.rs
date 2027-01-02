@@ -26,6 +26,7 @@ use crate::metadata;
 pub mod collections;
 pub mod kindle;
 mod lua;
+pub mod series;
 pub mod transfer;
 pub mod volumes;
 
