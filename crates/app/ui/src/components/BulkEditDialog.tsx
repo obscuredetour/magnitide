@@ -1,4 +1,14 @@
-import { createResource, createSignal, For, type JSX, onMount, type ParentProps, Show } from 'solid-js';
+import {
+  createEffect,
+  createResource,
+  createSignal,
+  For,
+  type JSX,
+  on,
+  onMount,
+  type ParentProps,
+  Show,
+} from 'solid-js';
 import { createStore } from 'solid-js/store';
 
 import { api, type BulkEdit, errorMessage, type FieldValue, onBulkProgress, type Shared } from '../api';
@@ -13,6 +23,7 @@ import { CustomFieldInput, customFieldHint } from './CustomFieldInput';
 import { primaryButton, secondaryButton, smallButton } from '../buttons';
 import { keys } from '../keys';
 import { backdropDismiss } from '../backdrop';
+import { nextAfter, sameSeries } from '../seriesNext';
 
 const input =
   'h-8 w-full rounded-control border border-line bg-field px-2.5 outline-none select-text placeholder:text-faint focus:border-focus focus:ring-3 focus:ring-focus/20';
@@ -109,6 +120,29 @@ export function BulkEditDialog(props: { ids: number[] }) {
   const [removeTags, setRemoveTags] = createSignal<ReadonlySet<string>>(new Set());
   const [numbering, setNumbering] = createSignal(false);
   const [seriesStart, setSeriesStart] = createSignal(1);
+  // Numbering starts after the last book of a series the library has, until a start is typed.
+  const [startTyped, setStartTyped] = createSignal(false);
+  const [next] = createResource(
+    () => (draft.series ? (names()?.series.find((s) => sameSeries(s, draft.series)) ?? null) : null),
+    (name) =>
+      api
+        .listBooks('', 'series', 'asc', null)
+        .then((rows) => nextAfter(name, rows, props.ids))
+        .catch(() => null),
+  );
+  const nextInSeries = () => {
+    const found = next();
+    return found && draft.series && sameSeries(found.name, draft.series) ? found : null;
+  };
+  createEffect(
+    on(
+      () => nextInSeries()?.number,
+      (number) => {
+        if (!startTyped()) setSeriesStart(number ?? 1);
+      },
+      { defer: true },
+    ),
+  );
   const [saving, setSaving] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   /** What "Fill from a book" last did, to say so. */
@@ -327,7 +361,11 @@ export function BulkEditDialog(props: { ids: number[] }) {
                   setDraft('series', undefined);
                   setNumbering(false);
                 }}
-                hint={mixedHint(v().series, 'series')}
+                hint={
+                  nextInSeries()
+                    ? `${plural(nextInSeries()!.books, 'other book', 'other books')} in it already; the next is number ${nextInSeries()!.number}.`
+                    : mixedHint(v().series, 'series')
+                }
               >
                 <Autocomplete
                   class={input}
@@ -351,7 +389,10 @@ export function BulkEditDialog(props: { ids: number[] }) {
                     class="h-6 w-16 rounded-control border border-line bg-field px-1.5 tabular-nums disabled:opacity-50"
                     disabled={!numbering()}
                     value={seriesStart()}
-                    onInput={(e) => setSeriesStart(Number(e.currentTarget.value) || 0)}
+                    onInput={(e) => {
+                      setStartTyped(true);
+                      setSeriesStart(Number(e.currentTarget.value) || 0);
+                    }}
                   />
                   <span class="min-w-0 truncate text-faint" title={order().join('\n')}>
                     {order()
